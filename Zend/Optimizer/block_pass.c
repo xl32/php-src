@@ -1067,6 +1067,7 @@ static void assemble_code_blocks(const zend_cfg *cfg, zend_op_array *op_array, z
 				ZEND_SET_OP_JMP_ADDR(opline, opline->op2, new_opcodes + blocks[b->successors[0]].start);
 				break;
 			case ZEND_CATCH:
+			case ZEND_UNCATCH:
 				if (!(opline->extended_value & ZEND_LAST_CATCH)) {
 					ZEND_SET_OP_JMP_ADDR(opline, opline->op2, new_opcodes + blocks[b->successors[0]].start);
 				}

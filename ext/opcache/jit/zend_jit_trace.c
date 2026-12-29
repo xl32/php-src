@@ -328,6 +328,7 @@ static int zend_jit_trace_may_exit(const zend_op_array *op_array, const zend_op 
 			}
 			break;
 		case ZEND_CATCH:
+		case ZEND_UNCATCH:
 		case ZEND_FAST_CALL:
 		case ZEND_FAST_RET:
 		case ZEND_GENERATOR_CREATE:
@@ -9020,6 +9021,7 @@ static zend_always_inline uint8_t zend_jit_trace_supported(const zend_op *opline
 {
 	switch (opline->opcode) {
 		case ZEND_CATCH:
+		case ZEND_UNCATCH:
 		case ZEND_FAST_CALL:
 		case ZEND_FAST_RET:
 			return ZEND_JIT_TRACE_UNSUPPORTED;

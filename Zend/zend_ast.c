@@ -3140,6 +3140,10 @@ simple_list:
 				smart_str_appends(str, " $");
 				zend_ast_export_var(str, ast->child[1], indent);
 			}
+			if (ast->child[3]) {
+				smart_str_appends(str, ") when (");
+				zend_ast_export_ex(str, ast->child[3], 0, indent);
+			}
 			smart_str_appends(str, ") {\n");
 			zend_ast_export_stmt(str, ast->child[2], indent + 1);
 			zend_ast_export_indent(str, indent);
