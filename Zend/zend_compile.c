@@ -7547,6 +7547,9 @@ static void zend_compile_try(const zend_ast *ast) /* {{{ */
 		const zend_ast_list *classes = zend_ast_get_list(catch_ast->child[0]);
 		zend_ast *var_ast = catch_ast->child[1];
 		zend_ast *stmt_ast = catch_ast->child[2];
+		zend_ast *guard_ast = catch_ast->child[3];
+		uint32_t opnum_uncatch = (uint32_t)-1;
+		znode caught_node;
 		zend_string *var_name = var_ast ? zval_make_interned_string(zend_ast_get_zval(var_ast)) : NULL;
 		bool is_last_catch = (i + 1 == catches->children);
 
@@ -7554,6 +7557,11 @@ static void zend_compile_try(const zend_ast *ast) /* {{{ */
 		uint32_t opnum_catch = (uint32_t)-1;
 
 		CG(zend_lineno) = catch_ast->lineno;
+
+		if (guard_ast) {
+			caught_node.op_type = IS_TMP_VAR;
+			caught_node.u.op.var = get_temporary_variable();
+		}
 
 		for (j = 0; j < classes->children; j++) {
 			zend_ast *class_ast = classes->child[j];
@@ -7579,8 +7587,14 @@ static void zend_compile_try(const zend_ast *ast) /* {{{ */
 				zend_error_noreturn(E_COMPILE_ERROR, "Cannot re-assign $this");
 			}
 
-			opline->result_type = var_name ? IS_CV : IS_UNUSED;
-			opline->result.var = var_name ? lookup_cv(var_name) : -1;
+			if (guard_ast) {
+				/* Keep the exception alive in a TMP until the guard has decided. */
+				SET_NODE(opline->result, &caught_node);
+				opline->result_type = IS_TMP_VAR;
+			} else {
+				opline->result_type = var_name ? IS_CV : IS_UNUSED;
+				opline->result.var = var_name ? lookup_cv(var_name) : -1;
+			}
 
 			if (is_last_catch && is_last_class) {
 				opline->extended_value |= ZEND_LAST_CATCH;
@@ -7599,6 +7613,24 @@ static void zend_compile_try(const zend_ast *ast) /* {{{ */
 
 		efree(jmp_multicatch);
 
+		if (guard_ast) {
+			znode cond_node;
+			if (var_name) {
+				znode var_node, copy_node;
+				var_node.op_type = IS_CV;
+				var_node.u.op.var = lookup_cv(var_name);
+				zend_emit_op_tmp(&copy_node, ZEND_COPY_TMP, &caught_node, NULL);
+				zend_emit_op(NULL, ZEND_ASSIGN, &var_node, &copy_node);
+			}
+			zend_compile_expr(&cond_node, guard_ast);
+			uint32_t opnum_jmpnz = zend_emit_cond_jump(ZEND_JMPNZ, &cond_node, 0);
+			opnum_uncatch = get_next_op_number();
+			opline = zend_emit_op(NULL, ZEND_UNCATCH, &caught_node, NULL);
+			opline->extended_value = is_last_catch ? ZEND_LAST_CATCH : 0;
+			zend_update_jump_target_to_next(opnum_jmpnz);
+			zend_emit_op(NULL, ZEND_FREE, &caught_node, NULL);
+		}
+
 		zend_compile_stmt(stmt_ast);
 
 		if (!is_last_catch) {
@@ -7609,6 +7641,9 @@ static void zend_compile_try(const zend_ast *ast) /* {{{ */
 		opline = &CG(active_op_array)->opcodes[opnum_catch];
 		if (!is_last_catch) {
 			opline->op2.opline_num = get_next_op_number();
+			if (guard_ast) {
+				CG(active_op_array)->opcodes[opnum_uncatch].op2.opline_num = get_next_op_number();
+			}
 		}
 	}
 

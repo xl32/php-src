@@ -4239,6 +4239,7 @@ static int zend_jit_tail_handler(zend_jit_ctx *jit, const zend_op *opline)
 			zend_jit_tailcall_handler(jit, ir_CONST_OPCODE_HANDLER_FUNC(handler));
 		} else if ((jit->ssa->cfg.flags & ZEND_FUNC_RECURSIVE_DIRECTLY)
 		 && (opline->opcode == ZEND_CATCH
+		  || opline->opcode == ZEND_UNCATCH
 		  || opline->opcode == ZEND_FAST_CALL
 		  || opline->opcode == ZEND_FAST_RET
 		  || opline->opcode == ZEND_MATCH_ERROR

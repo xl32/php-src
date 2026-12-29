@@ -776,6 +776,10 @@ static void emit_live_range(
 			kind = ZEND_LIVE_SILENCE;
 			start++;
 			break;
+		case ZEND_CATCH:
+			kind = ZEND_LIVE_CAUGHT;
+			start++;
+			break;
 		case ZEND_ROPE_INIT:
 			kind = ZEND_LIVE_ROPE;
 			/* ROPE live ranges include the generating opcode. */
@@ -1210,6 +1214,7 @@ ZEND_API void pass_two(zend_op_array *op_array)
 				opline->extended_value = ZEND_OPLINE_NUM_TO_OFFSET(op_array, opline, opline->extended_value);
 				break;
 			case ZEND_CATCH:
+			case ZEND_UNCATCH:
 				if (!(opline->extended_value & ZEND_LAST_CATCH)) {
 					ZEND_PASS_TWO_UPDATE_JMP_TARGET(op_array, opline, opline->op2);
 				}

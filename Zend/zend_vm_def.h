@@ -4885,7 +4885,10 @@ ZEND_VM_HANDLER(107, ZEND_CATCH, CONST, JMP_ADDR, LAST_CATCH|CACHE_SLOT)
 
 	exception = EG(exception);
 	EG(exception) = NULL;
-	if (RETURN_VALUE_USED(opline)) {
+	if (opline->result_type == IS_TMP_VAR) {
+		/* Guarded catch: ZEND_UNCATCH or ZEND_FREE consumes this. */
+		ZVAL_OBJ(EX_VAR(opline->result.var), exception);
+	} else if (RETURN_VALUE_USED(opline)) {
 		/* Always perform a strict assignment. There is a reasonable expectation that if you
 		 * write "catch (Exception $e)" then $e will actually be instanceof Exception. As such,
 		 * we should not permit coercion to string here. */
@@ -4896,6 +4899,25 @@ ZEND_VM_HANDLER(107, ZEND_CATCH, CONST, JMP_ADDR, LAST_CATCH|CACHE_SLOT)
 		OBJ_RELEASE(exception);
 	}
 	ZEND_VM_NEXT_OPCODE_CHECK_EXCEPTION();
+}
+
+/* The guard of a catch clause was false: put the exception back in flight and
+ * continue with the next clause, or leave the try statement after the last one. */
+ZEND_VM_HANDLER(214, ZEND_UNCATCH, TMP, JMP_ADDR, LAST_CATCH)
+{
+	USE_OPLINE
+	zval *caught;
+
+	SAVE_OPLINE();
+	caught = EX_VAR(opline->op1.var);
+	ZEND_ASSERT(EG(exception) == NULL && Z_TYPE_P(caught) == IS_OBJECT);
+	EG(exception) = Z_OBJ_P(caught);
+	ZVAL_UNDEF(caught);
+	if (opline->extended_value & ZEND_LAST_CATCH) {
+		zend_rethrow_exception(execute_data);
+		HANDLE_EXCEPTION();
+	}
+	ZEND_VM_JMP_EX(OP_JMP_ADDR(opline, opline->op2), 0);
 }
 
 ZEND_VM_HOT_HANDLER(65, ZEND_SEND_VAL, CONST|TMPVAR, CONST|UNUSED|NUM)

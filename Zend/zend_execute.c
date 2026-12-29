@@ -4981,6 +4981,17 @@ static void cleanup_live_vars(zend_execute_data *execute_data, uint32_t op_num, 
 					ZVAL_COPY_VALUE(&tmp, var);
 					ZVAL_UNDEF(var);
 					zval_ptr_dtor_nogc(&tmp);
+				} else if (kind == ZEND_LIVE_CAUGHT) {
+					/* Undef if ZEND_UNCATCH already moved it back to EG(exception). */
+					if (Z_TYPE_P(var) == IS_OBJECT) {
+						zend_object *caught = Z_OBJ_P(var);
+						ZVAL_UNDEF(var);
+						if (EG(exception)) {
+							zend_exception_set_previous(EG(exception), caught);
+						} else {
+							OBJ_RELEASE(caught);
+						}
+					}
 				} else if (kind == ZEND_LIVE_NEW) {
 					zend_object *obj;
 					ZEND_ASSERT(Z_TYPE_P(var) == IS_OBJECT);
@@ -5098,7 +5109,7 @@ ZEND_API HashTable *zend_unfinished_execution_gc_ex(zend_execute_data *execute_d
 				uint32_t kind = range->var & ZEND_LIVE_MASK;
 				uint32_t var_num = range->var & ~ZEND_LIVE_MASK;
 				zval *var = EX_VAR(var_num);
-				if (kind == ZEND_LIVE_TMPVAR || kind == ZEND_LIVE_LOOP) {
+				if (kind == ZEND_LIVE_TMPVAR || kind == ZEND_LIVE_LOOP || kind == ZEND_LIVE_CAUGHT) {
 					zend_get_gc_buffer_add_zval(gc_buffer, var);
 				}
 			}

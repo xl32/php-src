@@ -291,6 +291,7 @@ static int zend_jit_needs_call_chain(zend_call_info *call_info, uint32_t b, cons
 					case ZEND_JMP_NULL:
 					case ZEND_ASSERT_CHECK:
 					case ZEND_CATCH:
+				case ZEND_UNCATCH:
 					case ZEND_DECLARE_ANON_CLASS:
 					case ZEND_FE_FETCH_R:
 					case ZEND_FE_FETCH_RW:
@@ -377,6 +378,7 @@ static int zend_jit_needs_call_chain(zend_call_info *call_info, uint32_t b, cons
 				case ZEND_JMP_NULL:
 				case ZEND_ASSERT_CHECK:
 				case ZEND_CATCH:
+				case ZEND_UNCATCH:
 				case ZEND_DECLARE_ANON_CLASS:
 				case ZEND_FE_FETCH_R:
 				case ZEND_FE_FETCH_RW:
@@ -2800,6 +2802,7 @@ static int zend_jit(const zend_op_array *op_array, zend_ssa *ssa, const zend_op 
 					}
 					break;
 				case ZEND_CATCH:
+				case ZEND_UNCATCH:
 				case ZEND_FAST_CALL:
 				case ZEND_FAST_RET:
 				case ZEND_GENERATOR_CREATE:
