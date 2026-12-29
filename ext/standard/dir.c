@@ -455,9 +455,10 @@ PHP_FUNCTION(glob)
 	memset(&globbuf, 0, sizeof(globbuf));
 
 	int passed_glob_flags = flags & PHP_GLOB_FLAGMASK;
+	bool use_wrapper = php_glob_use_stream_wrapper(pattern, &globbuf, &passed_glob_flags);
 
 #ifdef ZTS
-	if (!IS_ABSOLUTE_PATH(pattern, pattern_len)) {
+	if (!use_wrapper && !IS_ABSOLUTE_PATH(pattern, pattern_len)) {
 		/* System glob uses the current work directory which is not thread safe.
 		 * The first fix is to override the functions used to open/read/... paths
 		 * with the VCWD ones used in PHP.
@@ -517,7 +518,7 @@ no_results:
 
 	array_init(return_value);
 	for (n = 0; n < (size_t)globbuf.gl_pathc; n++) {
-		if (PG(open_basedir) && *PG(open_basedir)) {
+		if (!use_wrapper && PG(open_basedir) && *PG(open_basedir)) {
 			if (php_check_open_basedir_ex(globbuf.gl_pathv[n], 0)) {
 				basedir_limit = 1;
 				continue;
@@ -534,6 +535,13 @@ no_results:
 		if (flags & PHP_GLOB_ONLYDIR) {
 			zend_stat_t s = {0};
 
+#ifdef PHP_GLOB_ALTDIRFUNC
+			if (use_wrapper) {
+				if (0 != globbuf.gl_stat(globbuf.gl_pathv[n], &s)) {
+					continue;
+				}
+			} else
+#endif
 			if (0 != VCWD_STAT(globbuf.gl_pathv[n], &s)) {
 				continue;
 			}

@@ -155,6 +155,9 @@ typedef struct _php_stream_wrapper_ops {
 	int (*stream_rmdir)(php_stream_wrapper *wrapper, const char *url, int options, php_stream_context *context);
 	/* Metadata handling */
 	int (*stream_metadata)(php_stream_wrapper *wrapper, const char *url, int options, void *value, php_stream_context *context);
+	/* Optional. Returns the canonical form of an existing URL, or NULL. A wrapper that sets this
+	 * must also support url_stat and dir_opener. It opts in to realpath() and glob(). */
+	zend_string *(*url_realpath)(php_stream_wrapper *wrapper, const char *url, php_stream_context *context);
 } php_stream_wrapper_ops;
 
 struct _php_stream_wrapper	{
@@ -627,6 +630,8 @@ PHPAPI zend_result php_register_url_stream_wrapper_volatile(zend_string *protoco
 PHPAPI zend_result php_unregister_url_stream_wrapper_volatile(zend_string *protocol);
 PHPAPI php_stream *_php_stream_open_wrapper_ex(const char *path, const char *mode, int options, zend_string **opened_path, php_stream_context *context STREAMS_DC);
 PHPAPI php_stream_wrapper *php_stream_locate_url_wrapper(const char *path, const char **path_for_open, int options);
+/* Returns the wrapper of path if it implements url_realpath, otherwise NULL. Never raises a diagnostic. */
+PHPAPI php_stream_wrapper *php_stream_locate_realpath_wrapper(const char *path);
 PHPAPI const char *php_stream_locate_eol(php_stream *stream, zend_string *buf);
 
 #define php_stream_open_wrapper(path, mode, options, opened)	_php_stream_open_wrapper_ex((path), (mode), (options), (opened), NULL STREAMS_CC)

@@ -202,6 +202,12 @@ PHP 8.7 UPGRADE NOTES
     milliseconds from DateTime objects and date strings. Previously, they
     discarded fractional seconds.
 
+- Phar:
+  . realpath() and SplFileInfo::getRealPath() now return the canonical path of
+    an existing phar:// path instead of false.
+  . glob(), GlobIterator and glob:// now match entries of an archive if the
+    pattern starts with phar://. Previously, there were no matches.
+
 - Sockets:
   . socket_accept() now records a failure on the listening socket, so that
     socket_last_error($socket) and socket_clear_error($socket) see it.

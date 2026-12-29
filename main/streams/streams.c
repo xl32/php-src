@@ -2056,6 +2056,24 @@ PHPAPI php_stream_wrapper *php_stream_locate_url_wrapper(const char *path, const
 }
 /* }}} */
 
+/* {{{ php_stream_locate_realpath_wrapper */
+PHPAPI php_stream_wrapper *php_stream_locate_realpath_wrapper(const char *path)
+{
+	size_t n = 0;
+
+	while (isalnum((unsigned char)path[n]) || path[n] == '+' || path[n] == '-' || path[n] == '.') {
+		n++;
+	}
+	if (n < 2 || strncmp(path + n, "://", 3) != 0) {
+		return NULL;
+	}
+
+	php_stream_wrapper *wrapper = zend_hash_str_find_ptr_lc(php_stream_get_url_stream_wrappers_hash(), path, n);
+
+	return wrapper && wrapper->wops->url_realpath ? wrapper : NULL;
+}
+/* }}} */
+
 PHPAPI int php_stream_mkdir(const char *path, int mode, int options, php_stream_context *context)
 {
 	php_stream_wrapper *wrapper = NULL;

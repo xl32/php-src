@@ -44,6 +44,8 @@
 #ifndef _PHP_GLOB_H_
 #define	_PHP_GLOB_H_
 
+#include "php.h"
+
 #if defined(HAVE_GLOB) && defined(PHP_SYSTEM_GLOB)
 #include <glob.h>
 
@@ -110,7 +112,6 @@
 #define php_globfree globfree
 #else
 
-#include "php.h"
 #include "Zend/zend_stream.h"
 
 typedef struct {
@@ -175,5 +176,9 @@ END_EXTERN_C()
 #endif
 
 #define PHP_GLOB_AVAILABLE_FLAGS (0 | PHP_GLOB_BRACE | PHP_GLOB_MARK | PHP_GLOB_NOSORT | PHP_GLOB_NOCHECK | PHP_GLOB_NOESCAPE | PHP_GLOB_ERR | PHP_GLOB_ONLYDIR)
+
+/* If pattern has a stream wrapper that implements url_realpath, makes php_glob() read directories
+ * through it and returns true. globbuf must be zeroed. open_basedir is enforced by the wrapper. */
+bool php_glob_use_stream_wrapper(const char *pattern, php_glob_t *globbuf, int *flags);
 
 #endif /* !_GLOB_H_ */

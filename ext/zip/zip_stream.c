@@ -389,7 +389,8 @@ static const php_stream_wrapper_ops zip_stream_wops = {
 	NULL,	/* rename */
 	NULL,	/* mkdir */
 	NULL,	/* rmdir */
-	NULL	/* metadata */
+	NULL,	/* metadata */
+	NULL, /* url_realpath */
 };
 
 const php_stream_wrapper php_stream_zip_wrapper = {

@@ -107,6 +107,11 @@ PHP 8.7 INTERNALS UPGRADE NOTES
     zend_is_callable_ex().
 
 - Added:
+  . Added the optional url_realpath member at the end of
+    php_stream_wrapper_ops. A wrapper that sets it is supported by realpath(),
+    SplFileInfo::getRealPath() and glob(). It must also set url_stat and
+    dir_opener.
+  . Added php_stream_locate_realpath_wrapper().
   . The zend_object_copy() function was added to increases the refcount of a
     zend_object* and returns it. Allowing more descriptive code rather than
     doing an assignment followed by GC_ADDREF().

@@ -473,7 +473,8 @@ static const php_stream_wrapper_ops php_stdio_wops = {
 	NULL, /* rename */
 	NULL, /* mkdir */
 	NULL, /* rmdir */
-	NULL
+	NULL,
+	NULL, /* url_realpath */
 };
 
 PHPAPI const php_stream_wrapper php_stream_php_wrapper =	{
