@@ -372,11 +372,19 @@ ZEND_API void zend_build_cfg(zend_arena **arena, const zend_op_array *op_array, 
 				BB_START(i + 1);
 				break;
 			case ZEND_CATCH:
-			case ZEND_UNCATCH:
 				if (!(opline->extended_value & ZEND_LAST_CATCH)) {
 					BB_START(OP_JMP_ADDR(opline, opline->op2) - op_array->opcodes);
 				}
 				BB_START(i + 1);
+				break;
+			case ZEND_UNCATCH:
+				if (!(opline->extended_value & ZEND_LAST_CATCH)) {
+					BB_START(OP_JMP_ADDR(opline, opline->op2) - op_array->opcodes);
+				}
+				/* the guarded block can be unreachable and removed: when (false) */
+				if (i + 1 < op_array->last) {
+					BB_START(i + 1);
+				}
 				break;
 			case ZEND_FE_FETCH_R:
 			case ZEND_FE_FETCH_RW:
