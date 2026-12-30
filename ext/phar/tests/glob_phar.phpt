@@ -16,7 +16,7 @@ $phar["long/$long.php"] = 'x';
 unset($phar);
 
 $root = 'phar://' . $archive;
-$show = fn($paths) => print(json_encode(is_array($paths) ? str_replace("$root/", '', $paths) : $paths, JSON_UNESCAPED_SLASHES) . "\n");
+$show = fn($paths) => print(json_encode(is_array($paths) ? str_replace(["$root/", '\\'], ['', '/'], $paths) : $paths, JSON_UNESCAPED_SLASHES) . "\n");
 
 $show(glob("$root/*"));
 $show(glob("$root/config/*.php"));
