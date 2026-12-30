@@ -2218,6 +2218,15 @@ PHP_FUNCTION(realpath)
 		Z_PARAM_PATH(filename, filename_len)
 	ZEND_PARSE_PARAMETERS_END();
 
+	php_stream_wrapper *wrapper = php_stream_locate_realpath_wrapper(filename);
+	if (wrapper) {
+		zend_string *resolved = wrapper->wops->url_realpath(wrapper, filename, NULL);
+		if (!resolved) {
+			RETURN_FALSE;
+		}
+		RETURN_STR(resolved);
+	}
+
 	if (VCWD_REALPATH(filename, resolved_path_buff)) {
 		if (php_check_open_basedir(resolved_path_buff)) {
 			RETURN_FALSE;

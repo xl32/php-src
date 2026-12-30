@@ -1219,7 +1219,8 @@ static const php_stream_wrapper_ops ftp_stream_wops = {
 	php_stream_ftp_rename, /* rename */
 	php_stream_ftp_mkdir,  /* mkdir */
 	php_stream_ftp_rmdir,  /* rmdir */
-	NULL
+	NULL,
+	NULL, /* url_realpath */
 };
 
 PHPAPI const php_stream_wrapper php_stream_ftp_wrapper =	{

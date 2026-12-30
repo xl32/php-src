@@ -17,6 +17,12 @@
 
 #include "php_glob.h"
 
+#ifdef PHP_WIN32
+# include "win32/readdir.h"
+#else
+# include <dirent.h>
+#endif
+
 typedef struct {
 	php_glob_t glob;
 	size_t   index;
@@ -29,6 +35,78 @@ typedef struct {
 	size_t   open_basedir_indexmap_size;
 	bool     open_basedir_used;
 } glob_s_t;
+
+#ifdef PHP_GLOB_ALTDIRFUNC
+typedef struct {
+	php_stream *stream;
+	union {
+		struct dirent entry;
+		/* d_name can be declared shorter than the names a wrapper returns */
+		char buf[offsetof(struct dirent, d_name) + MAXPATHLEN];
+	} u;
+} php_glob_wrapper_dir;
+
+static void *php_glob_wrapper_opendir(const char *path)
+{
+	php_stream *stream = php_stream_opendir(path, 0, NULL);
+	if (!stream) {
+		return NULL;
+	}
+
+	php_glob_wrapper_dir *dir = emalloc(sizeof(*dir));
+	dir->stream = stream;
+	return dir;
+}
+
+static struct dirent *php_glob_wrapper_readdir(void *ptr)
+{
+	php_glob_wrapper_dir *dir = ptr;
+	php_stream_dirent ent;
+
+	if (!php_stream_readdir(dir->stream, &ent)) {
+		return NULL;
+	}
+	memcpy(dir->u.buf + offsetof(struct dirent, d_name), ent.d_name, strlen(ent.d_name) + 1);
+	return &dir->u.entry;
+}
+
+static void php_glob_wrapper_closedir(void *ptr)
+{
+	php_glob_wrapper_dir *dir = ptr;
+
+	php_stream_closedir(dir->stream);
+	efree(dir);
+}
+
+static int php_glob_wrapper_stat(const char *path, zend_stat_t *sb)
+{
+	php_stream_wrapper *wrapper = php_stream_locate_realpath_wrapper(path);
+	php_stream_statbuf ssb;
+
+	if (!wrapper || wrapper->wops->url_stat(wrapper, path, PHP_STREAM_URL_STAT_QUIET, &ssb, NULL) != 0) {
+		return -1;
+	}
+	*sb = ssb.sb;
+	return 0;
+}
+#endif
+
+bool php_glob_use_stream_wrapper(const char *pattern, php_glob_t *globbuf, int *flags) /* {{{ */
+{
+#ifdef PHP_GLOB_ALTDIRFUNC
+	if (php_stream_locate_realpath_wrapper(pattern)) {
+		globbuf->gl_opendir = php_glob_wrapper_opendir;
+		globbuf->gl_readdir = php_glob_wrapper_readdir;
+		globbuf->gl_closedir = php_glob_wrapper_closedir;
+		globbuf->gl_lstat = php_glob_wrapper_stat;
+		globbuf->gl_stat = php_glob_wrapper_stat;
+		*flags |= PHP_GLOB_ALTDIRFUNC;
+		return true;
+	}
+#endif
+	return false;
+}
+/* }}} */
 
 PHPAPI char* _php_glob_stream_get_path(php_stream *stream, size_t *plen STREAMS_DC) /* {{{ */
 {
@@ -210,12 +288,17 @@ static php_stream *php_glob_stream_opener(php_stream_wrapper *wrapper, const cha
 		}
 	}
 	const char *pattern = path;
+
+	pglob = ecalloc(1, sizeof(*pglob));
+	int glob_flags = 0;
+	bool use_wrapper = php_glob_use_stream_wrapper(pattern, &pglob->glob, &glob_flags);
+
 #ifdef ZTS
 	char cwd[MAXPATHLEN];
 	char work_pattern[MAXPATHLEN];
 	char *result;
 	size_t cwd_skip = 0;
-	if (!IS_ABSOLUTE_PATH(path, strlen(path))) {
+	if (!use_wrapper && !IS_ABSOLUTE_PATH(path, strlen(path))) {
 		result = VCWD_GETCWD(cwd, MAXPATHLEN);
 		if (!result) {
 			cwd[0] = '\0';
@@ -232,9 +315,7 @@ static php_stream *php_glob_stream_opener(php_stream_wrapper *wrapper, const cha
 	}
 #endif
 
-	pglob = ecalloc(1, sizeof(*pglob));
-
-	if (0 != (ret = php_glob(pattern, pglob->flags & PHP_GLOB_FLAGMASK, NULL, &pglob->glob))) {
+	if (0 != (ret = php_glob(pattern, glob_flags, NULL, &pglob->glob))) {
 #ifdef PHP_GLOB_NOMATCH
 		if (PHP_GLOB_NOMATCH != ret)
 #endif
@@ -260,7 +341,7 @@ static php_stream *php_glob_stream_opener(php_stream_wrapper *wrapper, const cha
 #endif
 
 	/* if open_basedir in use, check and filter restricted paths */
-	if ((options & STREAM_DISABLE_OPEN_BASEDIR) == 0) {
+	if (!use_wrapper && (options & STREAM_DISABLE_OPEN_BASEDIR) == 0) {
 		pglob->open_basedir_used = true;
 		for (i = 0; i < pglob->glob.gl_pathc; i++) {
 			if (!php_check_open_basedir_ex(pglob->glob.gl_pathv[i], 0)) {
@@ -309,7 +390,8 @@ static const php_stream_wrapper_ops  php_glob_stream_wrapper_ops = {
 	NULL,
 	NULL,
 	NULL,
-	NULL
+	NULL,
+	NULL, /* url_realpath */
 };
 
 const php_stream_wrapper  php_glob_stream_wrapper = {

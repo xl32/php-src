@@ -287,7 +287,8 @@ static const php_stream_wrapper_ops bzip2_stream_wops = {
 	NULL, /* rename */
 	NULL, /* mkdir */
 	NULL, /* rmdir */
-	NULL
+	NULL,
+	NULL, /* url_realpath */
 };
 
 static const php_stream_wrapper php_stream_bzip2_wrapper = {

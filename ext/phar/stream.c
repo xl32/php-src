@@ -43,7 +43,8 @@ static const php_stream_wrapper_ops phar_stream_wops = {
 	phar_wrapper_rename,   /* rename */
 	phar_wrapper_mkdir,    /* create directory */
 	phar_wrapper_rmdir,    /* remove directory */
-	NULL
+	NULL,
+	phar_wrapper_realpath, /* realpath */
 };
 
 const php_stream_wrapper php_stream_phar_wrapper = {
@@ -664,6 +665,55 @@ static int phar_wrapper_stat(php_stream_wrapper *wrapper, const char *url, int f
 free_resource:
 	php_url_free(resource);
 	return FAILURE;
+}
+/* }}} */
+
+/**
+ * Canonical form of a path within a phar archive: the same string that __FILE__ has in an included file
+ */
+static zend_string *phar_wrapper_realpath(php_stream_wrapper *wrapper, const char *url, php_stream_context *context) /* {{{ */
+{
+	php_stream_statbuf ssb;
+	zend_string *path = NULL, *resolved = NULL;
+	char archive[MAXPATHLEN];
+
+	/* opens the archive, mounts external files if needed */
+	if (phar_wrapper_stat(wrapper, url, PHP_STREAM_URL_STAT_QUIET, &ssb, context) != SUCCESS) {
+		return NULL;
+	}
+
+	zend_string *arch = phar_split_fname(url, strlen(url), &path, 2, 0);
+	if (!arch) {
+		return NULL;
+	}
+
+	const phar_archive_data *phar = phar_get_archive(ZSTR_VAL(arch), ZSTR_LEN(arch), NULL, 0, NULL);
+	if (phar) {
+		const char *internal_file = ZSTR_VAL(path) + 1; /* strip leading "/" */
+		phar_entry_info *entry = zend_hash_str_find_ptr(&phar->manifest, internal_file, ZSTR_LEN(path) - 1);
+
+		if (entry && entry->symlink) {
+			entry = phar_get_link_source(entry);
+			if (!entry) {
+				goto finish;
+			}
+			internal_file = ZSTR_VAL(entry->filename);
+		}
+
+		/* a new archive that was not written yet has no real path */
+		if (!VCWD_REALPATH(ZSTR_VAL(phar->fname), archive)) {
+			strlcpy(archive, ZSTR_VAL(phar->fname), sizeof(archive));
+		}
+#ifdef PHP_WIN32
+		phar_unixify_path_separators(archive, strlen(archive));
+#endif
+		resolved = zend_strpprintf(0, "phar://%s%s%s", archive, *internal_file ? "/" : "", internal_file);
+	}
+
+finish:
+	zend_string_release_ex(arch, false);
+	zend_string_release_ex(path, false);
+	return resolved;
 }
 /* }}} */
 

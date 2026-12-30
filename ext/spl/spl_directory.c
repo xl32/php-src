@@ -1239,6 +1239,14 @@ PHP_METHOD(SplFileInfo, getRealPath)
 		filename = intern->file_name ? ZSTR_VAL(intern->file_name) : NULL;
 	}
 
+	php_stream_wrapper *wrapper = filename ? php_stream_locate_realpath_wrapper(filename) : NULL;
+	if (wrapper) {
+		zend_string *resolved = wrapper->wops->url_realpath(wrapper, filename, NULL);
+		if (!resolved) {
+			RETURN_FALSE;
+		}
+		RETURN_STR(resolved);
+	}
 
 	if (filename && VCWD_REALPATH(filename, buff)) {
 #ifdef ZTS
