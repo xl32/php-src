@@ -3681,6 +3681,9 @@ PHP_METHOD(Phar, offsetGet)
 	phar_entry_info *entry = phar_get_entry_info_dir(phar_obj->archive, ZSTR_VAL(file_name), ZSTR_LEN(file_name), 1, &error, false);
 	if (!entry) {
 		zend_throw_exception_ex(spl_ce_BadMethodCallException, 0, "Entry %pS does not exist%s%s", file_name, error?", ":"", error?error:"");
+		if (error) {
+			efree(error);
+		}
 	} else {
 		if (entry->is_temp_dir) {
 			zend_string_efree(entry->filename);
@@ -4582,6 +4585,9 @@ PHP_METHOD(PharFileInfo, __construct)
 		zend_throw_exception_ex(spl_ce_RuntimeException, 0,
 			"Cannot access phar file entry '%pS' in archive '%pS'%s%s",
 			entry, arch, error ? ", " : "", error ? error : "");
+		if (error) {
+			efree(error);
+		}
 		zend_string_release_ex(entry, false);
 		zend_string_release_ex(arch, false);
 		RETURN_THROWS();
