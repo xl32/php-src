@@ -111,7 +111,7 @@ How files are divided into blocks is up to the writer. The prototype sorts PHP f
 
 ## Older versions of PHP
 
-PHP 8.6 and older cannot read version 2.0.0. They only check that the version is not too low, so a new number alone would not stop them. Version 1 has the number of files in the field that is 0 here, and it refuses an archive without files. PHP 8.5.14 and 8.6.1 stop with this error:
+PHP 8.6 and older cannot read version 2.0.0. They only check that the version is not too low, so a new number alone would not stop them. Version 1 has the number of files in the field that is 0 here, and it refuses an archive without files. This effectively stops older versions from running it. PHP 8.5.14 and 8.6.1 print this message:
 
     in phar "app.phar", manifest claims to have zero entries.  Phars must have at least 1 entry
 
@@ -140,15 +140,13 @@ The format needs libzstd 1.4.0 or newer. In the prototype it is optional (`--wit
 
 ## Tests and measurement
 
-The prototype passes all tests of ext/phar that can run on the test machine (485; 141 were skipped, for example those for bz2 and Windows), also with AddressSanitizer and UndefinedBehaviorSanitizer, with ZTS and in a build without libzstd. New tests cover these cases:
+The prototype passes all tests of ext/phar that can run on the test machine (486; 141 were skipped, for example those for bz2 and Windows), also with AddressSanitizer and UndefinedBehaviorSanitizer, with ZTS and in a build without libzstd. New tests cover these cases:
 
 - Every single byte of an archive is changed, and it is cut at every length. PHP reports an error each time.
 - Archives with a valid signature and a wrong index are refused.
 - Each path gives the same answer as in version 1. For the Laravel application this was also compared for 28,290 existing and missing paths.
 
 It has not been tested on Windows or on a big-endian machine.
-
-Known gap: when some damaged archives are refused, an error message is not freed until the end of the request.
 
 PHP 8.7.0-dev, Laravel 13.50.0, 4 CPU cores in Docker. All variants contain the same files, with comments stripped. PHP had the [realpath() and glob() prototype](https://github.com/xl32/php-src/pull/2) applied too, because Laravel needs it to run from a PHAR without changes. The [benchmark](https://github.com/xl32/phxl/tree/main/bench) is the one of phxl, with one more archive ([bench.patch](bench.patch)). Medians, without and with the file cache:
 
