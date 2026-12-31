@@ -146,7 +146,7 @@ static int phar_compare_dir_name(Bucket *f, Bucket *s)  /* {{{ */
  * files in a phar and retrieving its relative path.  From this, construct
  * a list of files/directories that are "in" the directory represented by dir
  */
-static php_stream *phar_make_dirstream(const char *dir, size_t dirlen, const HashTable *manifest) /* {{{ */
+static php_stream *phar_make_dirstream(const char *dir, size_t dirlen, phar_archive_data *phar) /* {{{ */
 {
 	HashTable *data;
 	const char *entry;
@@ -154,14 +154,19 @@ static php_stream *phar_make_dirstream(const char *dir, size_t dirlen, const Has
 	ALLOC_HASHTABLE(data);
 	zend_hash_init(data, 64, NULL, NULL, 0);
 
-	if ((*dir == '/' && dirlen == 1 && (zend_hash_num_elements(manifest) == 0)) || phar_path_is_magic_phar_ex(dir, dirlen)) {
+	if ((*dir == '/' && dirlen == 1 && !phar->index && zend_hash_num_elements(&phar->manifest) == 0) || phar_path_is_magic_phar_ex(dir, dirlen)) {
 		/* make empty root directory for empty phar */
 		/* make empty directory for .phar magic directory */
 		return php_stream_alloc(&phar_dir_ops, data, NULL, "r");
 	}
 
+	if (phar->index) {
+		phar_index_list(phar->index, dir, *dir == '/' ? 0 : dirlen, data);
+		goto sort;
+	}
+
 	zend_string *str_key;
-	ZEND_HASH_MAP_FOREACH_STR_KEY(manifest, str_key) {
+	ZEND_HASH_MAP_FOREACH_STR_KEY(&phar->manifest, str_key) {
 		size_t keylen = ZSTR_LEN(str_key);
 		if (keylen <= dirlen) {
 			if (keylen == 0 || keylen < dirlen || !strncmp(ZSTR_VAL(str_key), dir, dirlen)) {
@@ -223,6 +228,7 @@ static php_stream *phar_make_dirstream(const char *dir, size_t dirlen, const Has
 		}
 	} ZEND_HASH_FOREACH_END();
 
+sort:
 	if (FAILURE != zend_hash_has_more_elements(data)) {
 		zend_hash_sort(data, phar_compare_dir_name, 0);
 		return php_stream_alloc(&phar_dir_ops, data, NULL, "r");
@@ -270,7 +276,7 @@ php_stream *phar_wrapper_open_dir(php_stream_wrapper *wrapper, const char *path,
 
 	phar_request_initialize();
 
-	const phar_archive_data *phar = phar_get_archive(ZSTR_VAL(resource->host), ZSTR_LEN(resource->host), NULL, 0, &error);
+	phar_archive_data *phar = phar_get_archive(ZSTR_VAL(resource->host), ZSTR_LEN(resource->host), NULL, 0, &error);
 	if (!phar) {
 		if (error) {
 			php_stream_wrapper_log_warn(wrapper, context, options, NotFound, "%s", error);
@@ -286,7 +292,7 @@ php_stream *phar_wrapper_open_dir(php_stream_wrapper *wrapper, const char *path,
 	if (zend_string_equals(resource->path, ZSTR_CHAR('/'))) {
 		/* root directory requested */
 		php_url_free(resource);
-		return phar_make_dirstream("/", strlen("/"), &phar->manifest);
+		return phar_make_dirstream("/", strlen("/"), phar);
 	}
 
 	if (!HT_IS_INITIALIZED(&phar->manifest)) {
@@ -296,7 +302,7 @@ php_stream *phar_wrapper_open_dir(php_stream_wrapper *wrapper, const char *path,
 
 	const char *internal_file = ZSTR_VAL(resource->path) + 1; /* strip leading "/" */
 	size_t internal_file_len = ZSTR_LEN(resource->path) - 1;
-	const phar_entry_info *entry = zend_hash_str_find_ptr(&phar->manifest, internal_file, internal_file_len);
+	const phar_entry_info *entry = phar_find_entry(phar, internal_file, internal_file_len);
 	php_stream *ret;
 
 	if (NULL != entry && !entry->is_dir) {
@@ -308,17 +314,21 @@ php_stream *phar_wrapper_open_dir(php_stream_wrapper *wrapper, const char *path,
 			php_url_free(resource);
 			return ret;
 		}
-		ret = phar_make_dirstream(internal_file, internal_file_len, &phar->manifest);
+		ret = phar_make_dirstream(internal_file, internal_file_len, phar);
+		php_url_free(resource);
+		return ret;
+	} else if (phar->index && phar_has_dir(phar, internal_file, internal_file_len)) {
+		ret = phar_make_dirstream(internal_file, internal_file_len, phar);
 		php_url_free(resource);
 		return ret;
 	} else {
 		zend_string *str_key;
 
 		/* search for directory */
-		ZEND_HASH_MAP_FOREACH_STR_KEY(&phar->manifest, str_key) {
+		ZEND_HASH_MAP_FOREACH_STR_KEY(phar_manifest(phar), str_key) {
 			if (zend_string_starts_with_cstr(str_key, internal_file, internal_file_len)) {
 				/* directory found */
-				ret = phar_make_dirstream(internal_file, internal_file_len, &phar->manifest);
+				ret = phar_make_dirstream(internal_file, internal_file_len, phar);
 				php_url_free(resource);
 				return ret;
 			}
@@ -449,7 +459,7 @@ int phar_wrapper_mkdir(php_stream_wrapper *wrapper, const char *url_from, int mo
 	entry.flags = PHAR_ENT_PERM_DEF_DIR;
 	entry.old_flags = PHAR_ENT_PERM_DEF_DIR;
 
-	if (NULL == zend_hash_add_mem(&phar->manifest, entry.filename, &entry, sizeof(phar_entry_info))) {
+	if (NULL == zend_hash_add_mem(phar_manifest(phar), entry.filename, &entry, sizeof(phar_entry_info))) {
 		php_stream_wrapper_log_warn(wrapper, context, options, MkdirFailed,
 			"phar error: cannot create directory \"%pS\" in phar \"%pS\", adding to manifest failed",
 			entry.filename, phar->fname);
@@ -463,7 +473,7 @@ int phar_wrapper_mkdir(php_stream_wrapper *wrapper, const char *url_from, int mo
 		php_stream_wrapper_log_warn(wrapper, context, options, MkdirFailed,
 			"phar error: cannot create directory \"%pS\" in phar \"%pS\", %s",
 			entry.filename, phar->fname, error);
-		zend_hash_del(&phar->manifest, entry.filename);
+		zend_hash_del(phar_manifest(phar), entry.filename);
 		efree(error);
 		return 0;
 	}
@@ -549,7 +559,7 @@ int phar_wrapper_rmdir(php_stream_wrapper *wrapper, const char *url, int options
 	if (!entry->is_deleted) {
 		zend_string *str_key;
 
-		ZEND_HASH_MAP_FOREACH_STR_KEY(&phar->manifest, str_key) {
+		ZEND_HASH_MAP_FOREACH_STR_KEY(phar_manifest(phar), str_key) {
 			if (
 				zend_string_starts_with_cstr(str_key, ZSTR_VAL(resource->path)+1, path_len)
 				&& IS_SLASH(ZSTR_VAL(str_key)[path_len])

@@ -1,5 +1,5 @@
 /* This is a generated file, edit phar_object.stub.php instead.
- * Stub hash: 4d1023618fff80be6c8f49864312600adf358ff4 */
+ * Stub hash: 3e5b8be73aa8329b392adeff2c1e81f5213e63c4 */
 
 #include "zend_attributes.h"
 
@@ -38,6 +38,10 @@ ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_TENTATIVE_RETURN_TYPE_INFO_EX(arginfo_class_Phar_compressFiles, 0, 1, IS_VOID, 0)
 	ZEND_ARG_TYPE_INFO(0, compression, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Phar_stripComments, 0, 0, IS_VOID, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, keepDocComments, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_TENTATIVE_RETURN_TYPE_INFO_EX(arginfo_class_Phar_decompressFiles, 0, 0, IS_TRUE, 0)
@@ -403,6 +407,7 @@ ZEND_METHOD(Phar, addFromString);
 ZEND_METHOD(Phar, buildFromDirectory);
 ZEND_METHOD(Phar, buildFromIterator);
 ZEND_METHOD(Phar, compressFiles);
+ZEND_METHOD(Phar, stripComments);
 ZEND_METHOD(Phar, decompressFiles);
 ZEND_METHOD(Phar, compress);
 ZEND_METHOD(Phar, decompress);
@@ -476,6 +481,7 @@ static const zend_function_entry class_Phar_methods[] = {
 	ZEND_ME(Phar, buildFromDirectory, arginfo_class_Phar_buildFromDirectory, ZEND_ACC_PUBLIC)
 	ZEND_ME(Phar, buildFromIterator, arginfo_class_Phar_buildFromIterator, ZEND_ACC_PUBLIC)
 	ZEND_ME(Phar, compressFiles, arginfo_class_Phar_compressFiles, ZEND_ACC_PUBLIC)
+	ZEND_ME(Phar, stripComments, arginfo_class_Phar_stripComments, ZEND_ACC_PUBLIC)
 	ZEND_ME(Phar, decompressFiles, arginfo_class_Phar_decompressFiles, ZEND_ACC_PUBLIC)
 	ZEND_ME(Phar, compress, arginfo_class_Phar_compress, ZEND_ACC_PUBLIC)
 	ZEND_ME(Phar, decompress, arginfo_class_Phar_decompress, ZEND_ACC_PUBLIC)
@@ -635,6 +641,12 @@ static zend_class_entry *register_class_Phar(zend_class_entry *class_entry_Recur
 	zend_string *const_GZ_name = zend_string_init_interned("GZ", sizeof("GZ") - 1, true);
 	zend_declare_typed_class_constant(class_entry, const_GZ_name, &const_GZ_value, ZEND_ACC_PUBLIC, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_LONG));
 	zend_string_release_ex(const_GZ_name, true);
+
+	zval const_ZSTD_value;
+	ZVAL_LONG(&const_ZSTD_value, PHAR_ENT_COMPRESSED_ZSTD);
+	zend_string *const_ZSTD_name = zend_string_init_interned("ZSTD", sizeof("ZSTD") - 1, true);
+	zend_declare_typed_class_constant(class_entry, const_ZSTD_name, &const_ZSTD_value, ZEND_ACC_PUBLIC, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_LONG));
+	zend_string_release_ex(const_ZSTD_name, true);
 
 	zval const_NONE_value;
 	ZVAL_LONG(&const_NONE_value, PHAR_ENT_COMPRESSED_NONE);

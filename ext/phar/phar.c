@@ -224,6 +224,15 @@ void phar_destroy_phar_data(phar_archive_data *phar) /* {{{ */
 
 	phar_metadata_tracker_free(&phar->metadata_tracker, phar->is_persistent);
 
+	if (phar->blocks) {
+		phar_blocks_free(phar->blocks, phar->is_persistent);
+		phar->blocks = NULL;
+	}
+	if (phar->index) {
+		pefree(phar->index, phar->is_persistent);
+		phar->index = NULL;
+	}
+
 	if (phar->fp_refs) {
 		zend_ulong key;
 
@@ -275,7 +284,7 @@ bool phar_archive_delref(phar_archive_data *phar) /* {{{ */
 		PHAR_G(last_phar_name) = NULL;
 
 		/* This is a new phar that has perhaps had an alias/metadata set, but has never been flushed. */
-		bool remove_fname_cache = !zend_hash_num_elements(&phar->manifest);
+		bool remove_fname_cache = !phar->index && !zend_hash_num_elements(&phar->manifest);
 
 		if (phar->fp && (!(phar->flags & PHAR_FILE_COMPRESSION_MASK) || !phar->alias)) {
 			/* close open file handle - allows removal or rename of
@@ -353,6 +362,10 @@ static void destroy_phar_data(zval *zv) /* {{{ */
 {
 	phar_archive_data *phar_data = (phar_archive_data *)Z_PTR_P(zv);
 
+	if (phar_data->is_kept && PHAR_G(request_ends)) {
+		return;
+	}
+
 	if (PHAR_G(request_ends)) {
 		/* first, iterate over the manifest and close all PHAR_TMP entry fp handles,
 		this prevents unnecessary unfreed stream resources */
@@ -363,7 +376,7 @@ static void destroy_phar_data(zval *zv) /* {{{ */
 
 	zend_hash_apply_with_argument(&(PHAR_G(phar_alias_map)), phar_unalias_apply, phar_data);
 
-	if (--phar_data->refcount < 0) {
+	if (!phar_data->is_kept && --phar_data->refcount < 0) {
 		phar_destroy_phar_data(phar_data);
 	}
 }
@@ -464,6 +477,10 @@ static void phar_entry_data_release_fp(phar_entry_data *idata) /* {{{ */
 
 void phar_entry_delref(phar_entry_data *idata) /* {{{ */
 {
+	if (idata->block) {
+		zend_string_release(idata->block);
+	}
+
 	if (idata->internal_file && !idata->internal_file->is_persistent) {
 		if (--idata->internal_file->fp_refcount < 0) {
 			idata->internal_file->fp_refcount = 0;
@@ -493,7 +510,7 @@ ZEND_ATTRIBUTE_NONNULL void phar_entry_remove(phar_entry_data *idata, char **err
 
 	if (idata->internal_file->fp_refcount < 2 && idata->internal_file->fileinfo_lock_count == 0) {
 		phar_entry_data_release_fp(idata);
-		zend_hash_del(&idata->phar->manifest, idata->internal_file->filename);
+		zend_hash_del(phar_manifest(idata->phar), idata->internal_file->filename);
 		idata->phar->refcount--;
 		efree(idata);
 	} else {
@@ -598,7 +615,7 @@ static zend_result phar_open_parsed_phar(
 		if (!is_data) {
 			/* prevent any ".phar" without a stub getting through */
 			if (!phar->halt_offset && !phar->is_brandnew && (phar->is_tar || phar->is_zip)) {
-				if (PHAR_G(readonly) && !zend_hash_str_exists(&(phar->manifest), ZEND_STRL(".phar/stub.php"))) {
+				if (PHAR_G(readonly) && !phar_find_entry(phar, ZEND_STRL(".phar/stub.php"))) {
 					if (error) {
 						spprintf(error, 0, "'%s' is not a phar archive. Use PharData::__construct() for a standard zip or tar archive", fname);
 					}
@@ -869,6 +886,16 @@ static zend_result phar_parse_pharfile(php_stream *fp, const char *fname, size_t
 
 	/* extract the number of entries */
 	SAFE_PHAR_GET_32(buffer, endbuffer, manifest_count);
+
+	if (manifest_count == 0 && ((unsigned char) buffer[0] >> 4) == 2) {
+#ifdef HAVE_PHAR_ZSTD
+		zend_result result = phar_parse_blocks(fp, fname, fname_len, alias, alias_len, halt_offset, savebuf, manifest_len, pphar, compression, error);
+		efree(savebuf);
+		return result;
+#else
+		MAPPHAR_FAIL("phar \"%s\" is compressed with zstd, which this build of PHP does not support");
+#endif
+	}
 
 	if (manifest_count == 0) {
 		MAPPHAR_FAIL("in phar \"%s\", manifest claims to have zero entries.  Phars must have at least 1 entry");
@@ -2590,7 +2617,7 @@ ZEND_ATTRIBUTE_NONNULL_ARGS(1, 4) int phar_flush_ex(phar_archive_data *phar, zen
 
 	*error = NULL;
 
-	if (!zend_hash_num_elements(&phar->manifest) && !user_stub) {
+	if (!zend_hash_num_elements(phar_manifest(phar)) && !user_stub) {
 		return EOF;
 	}
 
@@ -2687,10 +2714,41 @@ ZEND_ATTRIBUTE_NONNULL_ARGS(1, 4) int phar_flush_ex(phar_archive_data *phar, zen
 	manifest_ftell = php_stream_tell(newfile);
 	halt_offset = manifest_ftell;
 
+#ifdef HAVE_PHAR_ZSTD
+	bool blocks = false;
+	ZEND_HASH_MAP_FOREACH_PTR(phar_manifest(phar), entry) {
+		if (!entry->is_deleted && (entry->flags & PHAR_ENT_COMPRESSED_ZSTD)) {
+			blocks = true;
+			break;
+		}
+	} ZEND_HASH_FOREACH_END();
+	if (blocks) {
+		zend_hash_apply(phar_manifest(phar), phar_flush_clean_deleted_apply);
+		if (phar_write_blocks(phar, newfile, error) != SUCCESS) {
+			if (must_close_old_file) {
+				php_stream_close(oldfile);
+			}
+			php_stream_close(newfile);
+			return EOF;
+		}
+		goto written;
+	}
+	if (phar->blocks) {
+		/* decompressFiles() has unpacked everything */
+		ZEND_HASH_MAP_FOREACH_PTR(phar_manifest(phar), entry) {
+			entry->in_block = false;
+			entry->header_offset = 0;
+		} ZEND_HASH_FOREACH_END();
+		phar_blocks_free(phar->blocks, false);
+		phar->blocks = NULL;
+		strcpy(phar->version, PHP_PHAR_API_VERSION);
+	}
+#endif
+
 	/* Check whether we can get rid of some of the deleted entries which are
 	 * unused. However some might still be in use so even after this clean-up
 	 * we need to skip entries marked is_deleted. */
-	zend_hash_apply(&phar->manifest, phar_flush_clean_deleted_apply);
+	zend_hash_apply(phar_manifest(phar), phar_flush_clean_deleted_apply);
 
 	/* compress as necessary, calculate crcs, serialize meta-data, manifest size, and file sizes */
 	main_metadata_str.s = NULL;
@@ -2703,7 +2761,7 @@ ZEND_ATTRIBUTE_NONNULL_ARGS(1, 4) int phar_flush_ex(phar_archive_data *phar, zen
 	}
 	new_manifest_count = 0;
 	offset = 0;
-	ZEND_HASH_MAP_FOREACH_PTR(&phar->manifest, entry) {
+	ZEND_HASH_MAP_FOREACH_PTR(phar_manifest(phar), entry) {
 		if (entry->cfp) {
 			/* did we forget to get rid of cfp last time? */
 			php_stream_close(entry->cfp);
@@ -2921,7 +2979,7 @@ ZEND_ATTRIBUTE_NONNULL_ARGS(1, 4) int phar_flush_ex(phar_archive_data *phar, zen
 	manifest_ftell = php_stream_tell(newfile);
 
 	/* now write the manifest */
-	ZEND_HASH_MAP_FOREACH_PTR(&phar->manifest, entry) {
+	ZEND_HASH_MAP_FOREACH_PTR(phar_manifest(phar), entry) {
 		const zend_string *metadata_str;
 		if (entry->is_deleted || entry->is_mounted) {
 			/* remove this from the new phar if deleted, ignore if mounted */
@@ -2999,7 +3057,7 @@ ZEND_ATTRIBUTE_NONNULL_ARGS(1, 4) int phar_flush_ex(phar_archive_data *phar, zen
 
 	/* now copy the actual file data to the new phar */
 	offset = php_stream_tell(newfile);
-	ZEND_HASH_MAP_FOREACH_PTR(&phar->manifest, entry) {
+	ZEND_HASH_MAP_FOREACH_PTR(phar_manifest(phar), entry) {
 		if (entry->is_deleted || entry->is_dir || entry->is_mounted) {
 			continue;
 		}
@@ -3110,6 +3168,9 @@ ZEND_ATTRIBUTE_NONNULL_ARGS(1, 4) int phar_flush_ex(phar_archive_data *phar, zen
 		php_stream_write(newfile, "GBMB", 4);
 	}
 
+#ifdef HAVE_PHAR_ZSTD
+written:
+#endif
 	/* finally, close the temp file, rename the original phar,
 	   move the temp to the old phar, unlink the old phar, and reload it into memory
 	*/
@@ -3192,7 +3253,7 @@ cleanup:
 	if (shared_cfp != NULL) {
 		php_stream_close(shared_cfp);
 	}
-	ZEND_HASH_MAP_FOREACH_PTR(&phar->manifest, entry) {
+	ZEND_HASH_MAP_FOREACH_PTR(phar_manifest(phar), entry) {
 		if (entry->cfp) {
 			entry->cfp = NULL;
 			entry->header_offset = 0;
@@ -3332,6 +3393,11 @@ static void mime_type_dtor(zval *zv)
 	free(Z_PTR_P(zv));
 }
 
+static void phar_kept_dtor(zval *zv)
+{
+	phar_destroy_phar_data(Z_PTR_P(zv));
+}
+
 PHP_GINIT_FUNCTION(phar) /* {{{ */
 {
 #if defined(COMPILE_DL_PHAR) && defined(ZTS)
@@ -3343,6 +3409,7 @@ PHP_GINIT_FUNCTION(phar) /* {{{ */
 	HT_INVALIDATE(&phar_globals->phar_persist_map);
 	HT_INVALIDATE(&phar_globals->phar_fname_map);
 	HT_INVALIDATE(&phar_globals->phar_alias_map);
+	zend_hash_init(&phar_globals->kept, 0, NULL, phar_kept_dtor, true);
 	phar_globals->readonly = 1;
 
 	zend_hash_init(&phar_globals->mime_types, 0, NULL, mime_type_dtor, 1);
@@ -3401,6 +3468,7 @@ PHP_GINIT_FUNCTION(phar) /* {{{ */
 PHP_GSHUTDOWN_FUNCTION(phar) /* {{{ */
 {
 	zend_hash_destroy(&phar_globals->mime_types);
+	zend_hash_destroy(&phar_globals->kept);
 }
 /* }}} */
 
@@ -3468,6 +3536,7 @@ void phar_request_initialize(void) /* {{{ */
 			} ZEND_HASH_FOREACH_END();
 
 			PHAR_G(cached_fp) = stuff;
+			PHAR_G(cached_fp_count) = zend_hash_num_elements(&cached_phars);
 		}
 
 		PHAR_G(phar_SERVER_mung_list) = 0;
@@ -3494,7 +3563,7 @@ PHP_RSHUTDOWN_FUNCTION(phar) /* {{{ */
 		PHAR_G(phar_SERVER_mung_list) = 0;
 
 		if (PHAR_G(cached_fp)) {
-			for (uint32_t i = 0; i < zend_hash_num_elements(&cached_phars); ++i) {
+			for (uint32_t i = 0; i < PHAR_G(cached_fp_count); ++i) {
 				if (PHAR_G(cached_fp)[i].fp) {
 					php_stream_close(PHAR_G(cached_fp)[i].fp);
 				}
@@ -3505,7 +3574,14 @@ PHP_RSHUTDOWN_FUNCTION(phar) /* {{{ */
 			}
 			efree(PHAR_G(cached_fp));
 			PHAR_G(cached_fp) = 0;
+			PHAR_G(cached_fp_count) = 0;
 		}
+		phar_block_cache_clear();
+
+		phar_archive_data *kept;
+		ZEND_HASH_MAP_FOREACH_PTR(&PHAR_G(kept), kept) {
+			kept->is_used = false;
+		} ZEND_HASH_FOREACH_END();
 
 		PHAR_G(request_init) = 0;
 
@@ -3549,6 +3625,11 @@ PHP_MINFO_FUNCTION(phar) /* {{{ */
 	} else {
 		php_info_print_table_row(2, "bzip2 compression", "disabled (install ext/bz2)");
 	}
+#ifdef HAVE_PHAR_ZSTD
+	php_info_print_table_row(2, "zstd compression", "enabled");
+#else
+	php_info_print_table_row(2, "zstd compression", "disabled");
+#endif
 #ifdef PHAR_HAVE_OPENSSL
 	php_info_print_table_row(2, "Native OpenSSL support", "enabled");
 #else

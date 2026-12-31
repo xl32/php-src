@@ -17,6 +17,10 @@ class Phar extends RecursiveDirectoryIterator implements Countable, ArrayAccess
      */
     const int GZ = UNKNOWN;
     /**
+     * @cvalue PHAR_ENT_COMPRESSED_ZSTD
+     */
+    const int ZSTD = UNKNOWN;
+    /**
      * @cvalue PHAR_ENT_COMPRESSED_NONE
      */
     const int NONE = UNKNOWN;
@@ -94,6 +98,8 @@ class Phar extends RecursiveDirectoryIterator implements Countable, ArrayAccess
 
     /** @tentative-return-type */
     public function compressFiles(int $compression): void {}
+
+    public function stripComments(bool $keepDocComments = false): void {}
 
     /** @tentative-return-type */
     public function decompressFiles(): true {}

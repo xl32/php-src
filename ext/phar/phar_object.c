@@ -16,6 +16,7 @@
 */
 
 #include "phar_internal.h"
+#include "ext/standard/crc32.h"
 #include "func_interceptors.h"
 #include "phar_object_arginfo.h"
 #include "ext/spl/spl_array.h"
@@ -201,7 +202,7 @@ static phar_action_status phar_file_action(phar_archive_data *phar, phar_entry_i
 			}
 
 			/* prepare to output  */
-			fp = phar_get_efp(info, true);
+			fp = phar_in_block(info) ? NULL : phar_get_efp(info, true);
 
 			if (!fp) {
 				char *error;
@@ -362,7 +363,7 @@ static void phar_postprocess_ru_web(const char *fname, size_t fname_len, char *e
 	}
 
 	do {
-		if (zend_hash_str_exists(&(pphar->manifest), e, e_len)) {
+		if (phar_find_entry(pphar, e, e_len)) {
 			if (u) {
 				u[0] = '/';
 				*ru = estrndup(u, u_len+1);
@@ -497,7 +498,8 @@ carry_on2:
 			goto finish;
 		}
 carry_on:
-		if (SUCCESS != phar_mount_entry(pphar, actual, actual_len, path, path_len)) {
+		if ((pphar->is_kept && SUCCESS != phar_copy_on_write(&pphar))
+		 || SUCCESS != phar_mount_entry(pphar, actual, actual_len, path, path_len)) {
 			zend_throw_exception_ex(phar_ce_PharException, 0, "Mounting of %s to %s within phar %pS failed", path, actual, arch);
 		}
 
@@ -1009,8 +1011,16 @@ PHP_METHOD(Phar, canCompress)
 		RETURN_BOOL(PHAR_G(has_zlib));
 	case PHAR_ENT_COMPRESSED_BZ2:
 		RETURN_BOOL(PHAR_G(has_bz2));
+	case PHAR_ENT_COMPRESSED_ZSTD:
+#ifdef HAVE_PHAR_ZSTD
+		RETURN_TRUE;
+	default:
+		RETURN_TRUE;
+#else
+		RETURN_FALSE;
 	default:
 		RETURN_BOOL(PHAR_G(has_zlib) || PHAR_G(has_bz2));
+#endif
 	}
 }
 /* }}} */
@@ -1246,6 +1256,9 @@ PHP_METHOD(Phar, getSupportedCompression)
 	if (PHAR_G(has_bz2)) {
 		add_next_index_stringl(return_value, "BZIP2", 5);
 	}
+#ifdef HAVE_PHAR_ZSTD
+	add_next_index_stringl(return_value, "ZSTD", 4);
+#endif
 }
 /* }}} */
 
@@ -1286,6 +1299,11 @@ PHP_METHOD(Phar, unlinkArchive)
 			}
 			zend_string_release_ex(arch, false);
 		}
+	}
+
+	if (phar->is_kept && phar_copy_on_write(&phar) != SUCCESS) {
+		zend_throw_exception_ex(phar_ce_PharException, 0, "phar \"%pS\" is persistent, unable to copy on write", fname);
+		RETURN_THROWS();
 	}
 
 	if (phar->is_persistent) {
@@ -1874,7 +1892,7 @@ PHP_METHOD(Phar, count)
 
 	PHAR_ARCHIVE_OBJECT();
 
-	RETURN_LONG(zend_hash_num_elements(&phar_obj->archive->manifest));
+	RETURN_LONG(zend_hash_num_elements(phar_manifest(phar_obj->archive)));
 }
 /* }}} */
 
@@ -2091,7 +2109,7 @@ static zend_object *phar_rename_archive(phar_archive_data **sphar, char *ext) /*
 
 	if (NULL != (pphar = zend_hash_find_ptr(&(PHAR_G(phar_fname_map)), newpath))) {
 		if (zend_string_equals(pphar->fname, phar->fname)) {
-			if (!zend_hash_num_elements(&phar->manifest)) {
+			if (!zend_hash_num_elements(phar_manifest(phar))) {
 				pphar->is_tar = phar->is_tar;
 				pphar->is_zip = phar->is_zip;
 				pphar->is_data = phar->is_data;
@@ -2246,7 +2264,7 @@ static zend_object *phar_convert_to_other(phar_archive_data *source, int convert
 	phar_metadata_tracker_copy(&phar->metadata_tracker, &source->metadata_tracker, phar->is_persistent);
 
 	/* first copy each file's uncompressed contents to a temporary file and set per-file flags */
-	ZEND_HASH_MAP_FOREACH_PTR(&source->manifest, entry) {
+	ZEND_HASH_MAP_FOREACH_PTR(phar_manifest(source), entry) {
 
 		newentry = *entry;
 
@@ -2290,8 +2308,10 @@ no_copy:
 		newentry.is_modified = 1;
 		newentry.phar = phar;
 		newentry.old_flags = newentry.flags & ~PHAR_ENT_COMPRESSION_MASK; /* remove compression from old_flags */
+		newentry.flags &= ~PHAR_ENT_COMPRESSED_ZSTD;
+		newentry.in_block = false;
 		phar_set_inode(&newentry);
-		zend_hash_add_mem(&phar->manifest, newentry.filename, &newentry, sizeof(phar_entry_info));
+		zend_hash_add_mem(phar_manifest(phar), newentry.filename, &newentry, sizeof(phar_entry_info));
 		phar_add_virtual_dirs(phar, ZSTR_VAL(newentry.filename), ZSTR_LEN(newentry.filename));
 	} ZEND_HASH_FOREACH_END();
 
@@ -2603,7 +2623,7 @@ PHP_METHOD(Phar, delete)
 		zend_throw_exception_ex(phar_ce_PharException, 0, "phar \"%pS\" is persistent, unable to copy on write", phar_obj->archive->fname);
 		RETURN_THROWS();
 	}
-	if (NULL != (entry = zend_hash_find_ptr(&phar_obj->archive->manifest, file_name))) {
+	if (NULL != (entry = phar_find_entry(phar_obj->archive, ZSTR_VAL(file_name), ZSTR_LEN(file_name)))) {
 		if (entry->is_deleted) {
 			/* entry is deleted, but has not been flushed to disk yet */
 			RETURN_TRUE;
@@ -3333,6 +3353,20 @@ PHP_METHOD(Phar, compressFiles)
 			}
 			flags = PHAR_ENT_COMPRESSED_BZ2;
 			break;
+
+		case PHAR_ENT_COMPRESSED_ZSTD:
+#ifndef HAVE_PHAR_ZSTD
+			zend_throw_exception_ex(spl_ce_BadMethodCallException, 0,
+				"Cannot compress files within archive with zstd, PHP was built without --with-phar-zstd");
+			RETURN_THROWS();
+#endif
+			if (phar_obj->archive->is_zip || phar_obj->archive->is_tar) {
+				zend_throw_exception_ex(spl_ce_BadMethodCallException, 0,
+					"Cannot compress files within tar and zip archives with zstd");
+				RETURN_THROWS();
+			}
+			flags = PHAR_ENT_COMPRESSED_ZSTD;
+			break;
 		default:
 			zend_throw_exception_ex(spl_ce_BadMethodCallException, 0,
 				"Unknown compression specified, please pass one of Phar::GZ or Phar::BZ2");
@@ -3345,7 +3379,7 @@ PHP_METHOD(Phar, compressFiles)
 		RETURN_THROWS();
 	}
 
-	if (!pharobj_cancompress(&phar_obj->archive->manifest)) {
+	if (!pharobj_cancompress(phar_manifest(phar_obj->archive))) {
 		if (flags == PHAR_ENT_COMPRESSED_GZ) {
 			zend_throw_exception_ex(spl_ce_BadMethodCallException, 0,
 				"Cannot compress all files as Gzip, some are compressed as bzip2 and cannot be decompressed");
@@ -3360,7 +3394,7 @@ PHP_METHOD(Phar, compressFiles)
 		zend_throw_exception_ex(phar_ce_PharException, 0, "phar \"%pS\" is persistent, unable to copy on write", phar_obj->archive->fname);
 		RETURN_THROWS();
 	}
-	if (FAILURE == pharobj_set_compression(&phar_obj->archive->manifest, flags, &error)) {
+	if (FAILURE == pharobj_set_compression(phar_manifest(phar_obj->archive), flags, &error)) {
 		zend_throw_exception_ex(spl_ce_BadMethodCallException, 0, "%s", error);
 		efree(error);
 		RETURN_THROWS();
@@ -3370,6 +3404,75 @@ PHP_METHOD(Phar, compressFiles)
 
 	if (error) {
 		zend_throw_exception_ex(spl_ce_BadMethodCallException, 0, "%s", error);
+		efree(error);
+	}
+}
+/* }}} */
+
+/* {{{ Remove comments and indentation from the PHP files, without changing line numbers */
+PHP_METHOD(Phar, stripComments)
+{
+	bool keep_doc_comments = false;
+	char *error = NULL;
+	phar_entry_info *entry;
+
+	ZEND_PARSE_PARAMETERS_START(0, 1)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_BOOL(keep_doc_comments)
+	ZEND_PARSE_PARAMETERS_END();
+
+	PHAR_ARCHIVE_OBJECT();
+
+	if (PHAR_G(readonly)) {
+		zend_throw_exception_ex(spl_ce_BadMethodCallException, 0, "Phar is readonly, cannot strip comments");
+		RETURN_THROWS();
+	}
+	if (phar_obj->archive->is_persistent && FAILURE == phar_copy_on_write(&(phar_obj->archive))) {
+		zend_throw_exception_ex(phar_ce_PharException, 0, "phar \"%pS\" is persistent, unable to copy on write", phar_obj->archive->fname);
+		RETURN_THROWS();
+	}
+
+	phar_archive_data *phar = phar_obj->archive;
+	ZEND_HASH_MAP_FOREACH_PTR(phar_manifest(phar), entry) {
+		if (entry->is_deleted || entry->is_dir || entry->is_mounted || entry->symlink || entry->fp_refcount) {
+			continue;
+		}
+		zend_string *contents = phar_read_entry(entry, &error);
+		if (!contents) {
+			break;
+		}
+		zend_string *stripped = phar_strip_comments(contents, keep_doc_comments);
+		if (stripped != contents) {
+			if (!phar->ufp) {
+				phar->ufp = php_stream_fopen_tmpfile();
+			}
+			if (entry->fp_type == PHAR_MOD) {
+				php_stream_close(entry->fp);
+				entry->fp = NULL;
+			}
+			php_stream_seek(phar->ufp, 0, SEEK_END);
+			entry->fp_type = PHAR_UFP;
+			entry->offset = php_stream_tell(phar->ufp);
+			entry->uncompressed_filesize = ZSTR_LEN(stripped);
+			entry->is_modified = true;
+			entry->in_block = false;
+			if (php_stream_write(phar->ufp, ZSTR_VAL(stripped), ZSTR_LEN(stripped)) != (ssize_t) ZSTR_LEN(stripped)) {
+				error = estrdup("unable to write temporary file");
+			}
+		}
+		zend_string_release(stripped);
+		zend_string_release(contents);
+		if (error) {
+			break;
+		}
+	} ZEND_HASH_FOREACH_END();
+
+	if (!error) {
+		phar->is_modified = 1;
+		phar_flush(phar, &error);
+	}
+	if (error) {
+		zend_throw_exception_ex(phar_ce_PharException, 0, "%s", error);
 		efree(error);
 	}
 }
@@ -3390,7 +3493,7 @@ PHP_METHOD(Phar, decompressFiles)
 		RETURN_THROWS();
 	}
 
-	if (!pharobj_cancompress(&phar_obj->archive->manifest)) {
+	if (!pharobj_cancompress(phar_manifest(phar_obj->archive))) {
 		zend_throw_exception_ex(spl_ce_BadMethodCallException, 0,
 			"Cannot decompress all files, some are compressed as bzip2 or gzip and cannot be decompressed");
 		RETURN_THROWS();
@@ -3403,7 +3506,7 @@ PHP_METHOD(Phar, decompressFiles)
 			zend_throw_exception_ex(phar_ce_PharException, 0, "phar \"%pS\" is persistent, unable to copy on write", phar_obj->archive->fname);
 			RETURN_THROWS();
 		}
-		if (FAILURE == pharobj_set_compression(&phar_obj->archive->manifest, PHAR_ENT_COMPRESSED_NONE, &error)) {
+		if (FAILURE == pharobj_set_compression(phar_manifest(phar_obj->archive), PHAR_ENT_COMPRESSED_NONE, &error)) {
 			zend_throw_exception_ex(spl_ce_BadMethodCallException, 0, "%s", error);
 			efree(error);
 			RETURN_THROWS();
@@ -3457,14 +3560,14 @@ PHP_METHOD(Phar, copy)
 		RETURN_THROWS();
 	}
 
-	phar_entry_info *oldentry = zend_hash_find_ptr(&phar_obj->archive->manifest, old_file);
+	phar_entry_info *oldentry = phar_find_entry(phar_obj->archive, ZSTR_VAL(old_file), ZSTR_LEN(old_file));
 	if (!oldentry || oldentry->is_deleted) {
 		zend_throw_exception_ex(spl_ce_UnexpectedValueException, 0,
 			"file \"%pS\" cannot be copied to file \"%pS\", file does not exist in %pS", old_file, new_file, phar_obj->archive->fname);
 		RETURN_THROWS();
 	}
 
-	const phar_entry_info *temp = zend_hash_find_ptr(&phar_obj->archive->manifest, new_file);
+	const phar_entry_info *temp = phar_find_entry(phar_obj->archive, ZSTR_VAL(new_file), ZSTR_LEN(new_file));
 	if (temp && !temp->is_deleted) {
 		zend_throw_exception_ex(spl_ce_UnexpectedValueException, 0,
 			"file \"%pS\" cannot be copied to file \"%pS\", file must not already exist in phar %pS", old_file, new_file, phar_obj->archive->fname);
@@ -3485,7 +3588,7 @@ PHP_METHOD(Phar, copy)
 			RETURN_THROWS();
 		}
 		/* re-populate with copied-on-write entry */
-		oldentry = zend_hash_find_ptr(&phar_obj->archive->manifest, old_file);
+		oldentry = phar_find_entry(phar_obj->archive, ZSTR_VAL(old_file), ZSTR_LEN(old_file));
 	}
 
 	memcpy((void *) &newentry, oldentry, sizeof(phar_entry_info));
@@ -3519,7 +3622,7 @@ PHP_METHOD(Phar, copy)
 		}
 	}
 
-	zend_hash_add_mem(&oldentry->phar->manifest, newentry.filename, &newentry, sizeof(phar_entry_info));
+	zend_hash_add_mem(phar_manifest(oldentry->phar), newentry.filename, &newentry, sizeof(phar_entry_info));
 	phar_obj->archive->is_modified = 1;
 	phar_flush(phar_obj->archive, &error);
 
@@ -3543,7 +3646,7 @@ PHP_METHOD(Phar, offsetExists)
 
 	PHAR_ARCHIVE_OBJECT();
 
-	const phar_entry_info *entry = zend_hash_find_ptr(&phar_obj->archive->manifest, file_name);
+	const phar_entry_info *entry = phar_find_entry(phar_obj->archive, ZSTR_VAL(file_name), ZSTR_LEN(file_name));
 	if (entry != NULL) {
 		if (entry->is_deleted) {
 			/* entry is deleted, but has not been flushed to disk yet */
@@ -3557,7 +3660,7 @@ PHP_METHOD(Phar, offsetExists)
 		if (UNEXPECTED(!instanceof_function(phar_obj->spl.info_class, phar_ce_entry))) {
 			RETURN_FALSE;
 		}
-		RETURN_BOOL(zend_hash_exists(&phar_obj->archive->virtual_dirs, file_name));
+		RETURN_BOOL(phar_has_dir(phar_obj->archive, ZSTR_VAL(file_name), ZSTR_LEN(file_name)));
 	}
 }
 /* }}} */
@@ -3797,7 +3900,7 @@ PHP_METHOD(Phar, offsetUnset)
 		RETURN_THROWS();
 	}
 
-	phar_entry_info *entry = zend_hash_find_ptr(&phar_obj->archive->manifest, file_name);
+	phar_entry_info *entry = phar_find_entry(phar_obj->archive, ZSTR_VAL(file_name), ZSTR_LEN(file_name));
 	if (entry) {
 		if (entry->is_deleted) {
 			/* entry is deleted, but has not been flushed to disk yet */
@@ -3810,7 +3913,7 @@ PHP_METHOD(Phar, offsetUnset)
 				RETURN_THROWS();
 			}
 			/* re-populate entry after copy on write */
-			entry = zend_hash_find_ptr(&phar_obj->archive->manifest, file_name);
+			entry = phar_find_entry(phar_obj->archive, ZSTR_VAL(file_name), ZSTR_LEN(file_name));
 		}
 		entry->is_modified = 0;
 		entry->is_deleted = 1;
@@ -3909,7 +4012,7 @@ PHP_METHOD(Phar, getStub)
 	PHAR_ARCHIVE_OBJECT();
 
 	if (phar_obj->archive->is_tar || phar_obj->archive->is_zip) {
-		const phar_entry_info *stub = zend_hash_str_find_ptr(&(phar_obj->archive->manifest), ".phar/stub.php", sizeof(".phar/stub.php")-1);
+		const phar_entry_info *stub = phar_find_entry(phar_obj->archive, ".phar/stub.php", sizeof(".phar/stub.php")-1);
 
 		if (stub) {
 			if (phar_obj->archive->fp && !phar_obj->archive->is_brandnew && !(stub->flags & PHAR_ENT_COMPRESSION_MASK)) {
@@ -4297,26 +4400,26 @@ ZEND_ATTRIBUTE_NONNULL static zend_result phar_extract_file(bool overwrite, phar
 }
 /* }}} */
 
-ZEND_ATTRIBUTE_NONNULL_ARGS(1, 3, 5) static int extract_helper(const phar_archive_data *archive, zend_string *search, const zend_string *path_to, bool overwrite, char **error) { /* {{{ */
+ZEND_ATTRIBUTE_NONNULL_ARGS(1, 3, 5) static int extract_helper(phar_archive_data *archive, zend_string *search, const zend_string *path_to, bool overwrite, char **error) { /* {{{ */
 	int extracted = 0;
 	phar_entry_info *entry;
 
 	if (!search) {
 		/* nothing to match -- extract all files */
-		ZEND_HASH_MAP_FOREACH_PTR(&archive->manifest, entry) {
+		ZEND_HASH_MAP_FOREACH_PTR(phar_manifest(archive), entry) {
 			if (FAILURE == phar_extract_file(overwrite, entry, path_to, error)) return -1;
 			extracted++;
 		} ZEND_HASH_FOREACH_END();
 	} else if (zend_string_ends_with_literal(search, "/")) {
 		/* ends in "/" -- extract all entries having that prefix */
-		ZEND_HASH_MAP_FOREACH_PTR(&archive->manifest, entry) {
+		ZEND_HASH_MAP_FOREACH_PTR(phar_manifest(archive), entry) {
 			if (!zend_string_starts_with(entry->filename, search)) continue;
 			if (FAILURE == phar_extract_file(overwrite, entry, path_to, error)) return -1;
 			extracted++;
 		} ZEND_HASH_FOREACH_END();
 	} else {
 		/* otherwise, looking for an exact match */
-		entry = zend_hash_find_ptr(&archive->manifest, search);
+		entry = phar_find_entry(archive, ZSTR_VAL(search), ZSTR_LEN(search));
 		if (NULL == entry) return 0;
 		if (FAILURE == phar_extract_file(overwrite, entry, path_to, error)) return -1;
 		return 1;
@@ -4577,6 +4680,8 @@ PHP_METHOD(PharFileInfo, isCompressed)
 			RETURN_BOOL(entry_obj->entry->flags & PHAR_ENT_COMPRESSED_GZ);
 		case PHAR_ENT_COMPRESSED_BZ2:
 			RETURN_BOOL(entry_obj->entry->flags & PHAR_ENT_COMPRESSED_BZ2);
+		case PHAR_ENT_COMPRESSED_ZSTD:
+			RETURN_BOOL(entry_obj->entry->flags & PHAR_ENT_COMPRESSED_ZSTD);
 		default:
 			zend_throw_exception_ex(spl_ce_BadMethodCallException, 0, "Unknown compression type specified");
 			RETURN_THROWS();
@@ -4595,6 +4700,19 @@ PHP_METHOD(PharFileInfo, getCRC32)
 		zend_throw_exception_ex(spl_ce_BadMethodCallException, 0, \
 			"Phar entry is a directory, does not have a CRC"); \
 		RETURN_THROWS();
+	}
+
+	if (entry_obj->entry->in_block && !entry_obj->entry->crc32) {
+		/* version 2 does not store it */
+		char *error = NULL;
+		zend_string *contents = phar_read_entry(entry_obj->entry, &error);
+		if (!contents) {
+			zend_throw_exception_ex(phar_ce_PharException, 0, "%s", error);
+			efree(error);
+			RETURN_THROWS();
+		}
+		entry_obj->entry->crc32 = php_crc32_bulk_end(php_crc32_bulk_update(php_crc32_bulk_init(), ZSTR_VAL(contents), ZSTR_LEN(contents)));
+		zend_string_release(contents);
 	}
 
 	if (entry_obj->entry->is_crc_checked) {
@@ -4659,7 +4777,7 @@ PHP_METHOD(PharFileInfo, chmod)
 			RETURN_THROWS();
 		}
 		/* re-populate after copy-on-write */
-		entry_obj->entry = zend_hash_find_ptr(&phar->manifest, entry_obj->entry->filename);
+		entry_obj->entry = phar_find_entry(phar, ZSTR_VAL(entry_obj->entry->filename), ZSTR_LEN(entry_obj->entry->filename));
 	}
 	/* clear permissions */
 	entry_obj->entry->flags &= ~PHAR_ENT_PERM_MASK;
@@ -4752,7 +4870,7 @@ PHP_METHOD(PharFileInfo, setMetadata)
 			RETURN_THROWS();
 		}
 		/* re-populate after copy-on-write */
-		entry_obj->entry = zend_hash_find_ptr(&phar->manifest, entry_obj->entry->filename);
+		entry_obj->entry = phar_find_entry(phar, ZSTR_VAL(entry_obj->entry->filename), ZSTR_LEN(entry_obj->entry->filename));
 		ZEND_ASSERT(!entry_obj->entry->is_persistent); /* Should no longer be persistent */
 	}
 
@@ -4800,7 +4918,7 @@ PHP_METHOD(PharFileInfo, delMetadata)
 				RETURN_THROWS();
 			}
 			/* re-populate after copy-on-write */
-			entry_obj->entry = zend_hash_find_ptr(&phar->manifest, entry_obj->entry->filename);
+			entry_obj->entry = phar_find_entry(phar, ZSTR_VAL(entry_obj->entry->filename), ZSTR_LEN(entry_obj->entry->filename));
 		}
 		/* multiple values may reference the metadata */
 		phar_metadata_tracker_free(&entry_obj->entry->metadata_tracker, entry_obj->entry->is_persistent);
@@ -4914,7 +5032,11 @@ PHP_METHOD(PharFileInfo, compress)
 			RETURN_THROWS();
 		}
 		/* re-populate after copy-on-write */
-		entry_obj->entry = zend_hash_find_ptr(&phar->manifest, entry_obj->entry->filename);
+		entry_obj->entry = phar_find_entry(phar, ZSTR_VAL(entry_obj->entry->filename), ZSTR_LEN(entry_obj->entry->filename));
+	}
+	if (entry_obj->entry->flags & PHAR_ENT_COMPRESSED_ZSTD) {
+		zend_throw_exception_ex(spl_ce_BadMethodCallException, 0, "Cannot change the compression of a single file, all files are compressed together with zstd");
+		RETURN_THROWS();
 	}
 	switch (method) {
 		case PHAR_ENT_COMPRESSED_GZ:
@@ -5049,7 +5171,7 @@ PHP_METHOD(PharFileInfo, decompress)
 			RETURN_THROWS();
 		}
 		/* re-populate after copy-on-write */
-		entry_obj->entry = zend_hash_find_ptr(&phar->manifest, entry_obj->entry->filename);
+		entry_obj->entry = phar_find_entry(phar, ZSTR_VAL(entry_obj->entry->filename), ZSTR_LEN(entry_obj->entry->filename));
 	}
 	switch (entry_obj->entry->flags & PHAR_ENT_COMPRESSION_MASK) {
 		case PHAR_ENT_COMPRESSED_GZ:
@@ -5058,6 +5180,9 @@ PHP_METHOD(PharFileInfo, decompress)
 		case PHAR_ENT_COMPRESSED_BZ2:
 			compression_type = "bz2";
 			break;
+		case PHAR_ENT_COMPRESSED_ZSTD:
+			zend_throw_exception_ex(spl_ce_BadMethodCallException, 0, "Cannot change the compression of a single file, all files are compressed together with zstd");
+			RETURN_THROWS();
 		default:
 			zend_throw_exception_ex(spl_ce_BadMethodCallException, 0,
 				"Cannot decompress file compressed with unknown compression type");

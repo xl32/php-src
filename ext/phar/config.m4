@@ -4,6 +4,13 @@ PHP_ARG_ENABLE([phar],
     [Disable phar support])],
   [yes])
 
+PHP_ARG_WITH([phar-zstd],
+  [for zstd support in phar],
+  [AS_HELP_STRING([--with-phar-zstd],
+    [Support phar archives of version 2, which are compressed with zstd])],
+  [no],
+  [no])
+
 if test "$PHP_PHAR" != "no"; then
   PHP_NEW_EXTENSION([phar], m4_normalize([
       dirstream.c
@@ -11,6 +18,7 @@ if test "$PHP_PHAR" != "no"; then
       phar_object.c
       phar_path_check.c
       phar.c
+      phar2.c
       stream.c
       tar.c
       util.c
@@ -18,6 +26,15 @@ if test "$PHP_PHAR" != "no"; then
     ]),
     [$ext_shared],,
     [-DZEND_ENABLE_STATIC_TSRMLS_CACHE=1])
+
+  if test "$PHP_PHAR_ZSTD" != "no"; then
+    PKG_CHECK_MODULES([ZSTD], [libzstd >= 1.4.0])
+    PHP_EVAL_INCLINE([$ZSTD_CFLAGS])
+    PHP_EVAL_LIBLINE([$ZSTD_LIBS], [PHAR_SHARED_LIBADD])
+    PHP_SUBST([PHAR_SHARED_LIBADD])
+    AC_DEFINE([HAVE_PHAR_ZSTD], [1],
+      [Define to 1 if phar has zstd support.])
+  fi
 
   AC_MSG_CHECKING([for phar openssl support])
   AS_VAR_IF([PHP_OPENSSL_SHARED], [yes],

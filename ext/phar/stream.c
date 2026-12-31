@@ -391,6 +391,23 @@ static ssize_t phar_stream_read(php_stream *stream, char *buf, size_t count) /* 
 		return -1;
 	}
 
+#ifdef HAVE_PHAR_ZSTD
+	if (data->in_block) {
+		char *error = NULL;
+		if (!data->block && !(data->block = phar_get_block(entry, &error))) {
+			php_error_docref(NULL, E_WARNING, "%s", error);
+			efree(error);
+			stream->eof = 1;
+			return -1;
+		}
+		got = MIN(count, (size_t) (entry->uncompressed_filesize - data->position));
+		memcpy(buf, ZSTR_VAL(data->block) + entry->offset_abs + data->position, got);
+		data->position += got;
+		stream->eof = (data->position == (zend_off_t) entry->uncompressed_filesize);
+		return got;
+	}
+#endif
+
 	/* use our proxy position */
 	php_stream_seek(data->fp, data->position + data->zero, SEEK_SET);
 
@@ -438,6 +455,10 @@ static int phar_stream_seek(php_stream *stream, zend_off_t offset, int whence, z
 	}
 	if (temp_signed < data->zero) {
 		return -1;
+	}
+	if (data->in_block) {
+		*newoffset = data->position = temp_signed;
+		return 0;
 	}
 	res = php_stream_seek(data->fp, temp_signed, SEEK_SET);
 	*newoffset = php_stream_tell(data->fp) - data->zero;
@@ -610,13 +631,13 @@ static int phar_wrapper_stat(php_stream_wrapper *wrapper, const char *url, int f
 	}
 	internal_file_len = strlen(internal_file);
 	/* search through the manifest of files, and if we have an exact match, it's a file */
-	phar_entry_info *entry = zend_hash_str_find_ptr(&phar->manifest, internal_file, internal_file_len);
+	phar_entry_info *entry = phar_find_entry(phar, internal_file, internal_file_len);
 	if (entry) {
 		phar_dostat(phar, entry, ssb, false);
 		php_url_free(resource);
 		return SUCCESS;
 	}
-	if (zend_hash_str_exists(&(phar->virtual_dirs), internal_file, internal_file_len)) {
+	if (phar_has_dir(phar, internal_file, internal_file_len)) {
 		phar_dostat(phar, NULL, ssb, true);
 		php_url_free(resource);
 		return SUCCESS;
@@ -633,7 +654,7 @@ static int phar_wrapper_stat(php_stream_wrapper *wrapper, const char *url, int f
 				size_t test_len;
 				php_stream_statbuf ssbi;
 
-				if (NULL == (entry = zend_hash_find_ptr(&phar->manifest, str_key))) {
+				if (NULL == (entry = phar_find_entry(phar, ZSTR_VAL(str_key), ZSTR_LEN(str_key)))) {
 					goto free_resource;
 				}
 				if (!entry->tmp || !entry->is_mounted) {
@@ -651,7 +672,7 @@ static int phar_wrapper_stat(php_stream_wrapper *wrapper, const char *url, int f
 				}
 				efree(test);
 
-				entry = zend_hash_str_find_ptr(&phar->manifest, internal_file, internal_file_len);
+				entry = phar_find_entry(phar, internal_file, internal_file_len);
 				if (!entry) {
 					goto free_resource;
 				}
@@ -853,7 +874,7 @@ static int phar_wrapper_rename(php_stream_wrapper *wrapper, const char *url_from
 		return 0;
 	}
 
-	phar_entry_info *entry = zend_hash_str_find_ptr(&(phar->manifest), ZSTR_VAL(resource_from->path)+1, ZSTR_LEN(resource_from->path)-1);
+	phar_entry_info *entry = phar_find_entry(phar, ZSTR_VAL(resource_from->path)+1, ZSTR_LEN(resource_from->path)-1);
 	if (entry) {
 		phar_entry_info new, *source;
 
@@ -884,7 +905,7 @@ static int phar_wrapper_rename(php_stream_wrapper *wrapper, const char *url_from
 
 		/* add to the manifest, and then store the pointer to the new guy in entry
 		 * if it already exists, we overwrite the destination like what copy('phar://...', 'phar://...') does. */
-		entry = zend_hash_str_update_mem(&(phar->manifest), ZSTR_VAL(resource_to->path)+1, ZSTR_LEN(resource_to->path)-1, (void **)&new, sizeof(phar_entry_info));
+		entry = zend_hash_str_update_mem(phar_manifest(phar), ZSTR_VAL(resource_to->path)+1, ZSTR_LEN(resource_to->path)-1, (void **)&new, sizeof(phar_entry_info));
 
 		entry->filename = zend_string_init(ZSTR_VAL(resource_to->path)+1, ZSTR_LEN(resource_to->path)-1, false);
 		if (FAILURE == phar_copy_entry_fp(source, entry, &error)) {
@@ -893,14 +914,14 @@ static int phar_wrapper_rename(php_stream_wrapper *wrapper, const char *url_from
 			php_stream_wrapper_warn(wrapper, context, options, RenameFailed,
 				"phar error: cannot rename \"%s\" to \"%s\": %s", url_from, url_to, error);
 			efree(error);
-			zend_hash_del(&phar->manifest, entry->filename);
+			zend_hash_del(phar_manifest(phar), entry->filename);
 			return 0;
 		}
 		is_modified = true;
 		entry->is_modified = true;
 		is_dir = entry->is_dir;
 	} else {
-		is_dir = zend_hash_str_exists(&(phar->virtual_dirs), ZSTR_VAL(resource_from->path)+1, ZSTR_LEN(resource_from->path)-1);
+		is_dir = phar_has_dir(phar, ZSTR_VAL(resource_from->path)+1, ZSTR_LEN(resource_from->path)-1);
 		if (!is_dir) {
 			/* file does not exist */
 			php_url_free(resource_from);
@@ -921,7 +942,7 @@ static int phar_wrapper_rename(php_stream_wrapper *wrapper, const char *url_from
 		size_t from_len = ZSTR_LEN(resource_from->path) - 1;
 		size_t to_len = ZSTR_LEN(resource_to->path) - 1;
 
-		ZEND_HASH_MAP_FOREACH_BUCKET(&phar->manifest, b) {
+		ZEND_HASH_MAP_FOREACH_BUCKET(phar_manifest(phar), b) {
 			str_key = b->key;
 			entry = Z_PTR(b->val);
 			if (!entry->is_deleted &&
@@ -944,7 +965,7 @@ static int phar_wrapper_rename(php_stream_wrapper *wrapper, const char *url_from
 				b->key = new_str_key;
 			}
 		} ZEND_HASH_FOREACH_END();
-		zend_hash_rehash(&phar->manifest);
+		zend_hash_rehash(phar_manifest(phar));
 
 		ZEND_HASH_MAP_FOREACH_BUCKET(&phar->virtual_dirs, b) {
 			str_key = b->key;

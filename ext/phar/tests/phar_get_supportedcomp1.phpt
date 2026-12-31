@@ -8,7 +8,7 @@ zlib
 phar.require_hash=0
 --FILE--
 <?php
-var_dump(Phar::getSupportedCompression());
+var_dump(array_diff(Phar::getSupportedCompression(), ["ZSTD"]));
 ?>
 --EXPECT--
 array(2) {

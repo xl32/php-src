@@ -1,3 +1,5 @@
+$(builddir)/phar2.lo: $(top_srcdir)/Zend/zend_language_parser.h $(top_srcdir)/Zend/zend_language_scanner_defs.h
+
 $(srcdir)/phar_path_check.c: $(srcdir)/phar_path_check.re
 	@(cd $(top_srcdir); \
 	if test -f ./php_phar.h; then \

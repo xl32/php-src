@@ -60,6 +60,8 @@
 #define PHAR_ENT_COMPRESSED_NONE  0x00000000
 #define PHAR_ENT_COMPRESSED_GZ    0x00001000
 #define PHAR_ENT_COMPRESSED_BZ2   0x00002000
+/* only in archives of version 2, which compress all files together */
+#define PHAR_ENT_COMPRESSED_ZSTD  0x00004000
 
 #define PHAR_ENT_PERM_MASK        0x000001FF
 #define PHAR_ENT_PERM_MASK_USR    0x000001C0
@@ -95,6 +97,34 @@
 
 typedef struct _phar_entry_fp phar_entry_fp;
 typedef struct _phar_archive_data phar_archive_data;
+
+/* a zstd frame with the contents of one or more files */
+typedef struct _phar_block {
+	zend_off_t    offset;
+	uint32_t      packed;
+	uint32_t      size;
+	unsigned char sha256[32];
+} phar_block;
+
+typedef struct _phar_blocks {
+	int           fd; /* -1: read through the stream of the archive */
+	zend_stat_t   sb;
+	uint32_t      count;
+	phar_block    block[];
+} phar_blocks;
+
+/* The index of an archive of version 2, as it is in the file. A phar_entry_info is only created for a file that is used. */
+typedef struct _phar_index {
+	uint32_t      files;
+	const char    *columns;  /* PHAR_INDEX_*, one uint32 for each file */
+	const char    *names;    /* sorted, each with a \0 behind it */
+	const char    *metadata;
+	uint32_t      *name;     /* offset in names, one more than files */
+	uint32_t      *offset;   /* in the block */
+} phar_index;
+
+/* number of blocks that stay unpacked during a request */
+#define PHAR_BLOCK_CACHE 16
 
 ZEND_BEGIN_MODULE_GLOBALS(phar)
 	/* a list of phar_archive_data objects that reference a cached phar, so
@@ -151,6 +181,16 @@ ZEND_BEGIN_MODULE_GLOBALS(phar)
 	const char* last_alias;
 	phar_archive_data* last_phar;
 	HashTable mime_types;
+	/* archives of version 2 whose index stays in memory between requests, by path */
+	HashTable kept;
+	uint32_t  cached_fp_count;
+	uint32_t  block_tick;
+	struct {
+		const phar_blocks *blocks;
+		uint32_t           block;
+		uint32_t           used;
+		zend_string       *data;
+	} block_cache[PHAR_BLOCK_CACHE];
 ZEND_END_MODULE_GLOBALS(phar)
 
 ZEND_EXTERN_MODULE_GLOBALS(phar)
@@ -238,6 +278,8 @@ typedef struct _phar_entry_info {
 	bool             is_zip:1;
 	/* for cached phar entries */
 	bool             is_persistent:1;
+	/* the contents are in block header_offset, at offset_abs */
+	bool             in_block:1;
 } phar_entry_info;
 
 /* information about a phar file (the archive itself) */
@@ -268,6 +310,10 @@ struct _phar_archive_data {
 	char                     *signature;
 	phar_metadata_tracker metadata_tracker;
 	uint32_t                 phar_pos;
+	/* only for version 2 */
+	phar_blocks              *blocks;
+	/* not NULL: manifest and virtual_dirs only have what was used so far, see phar_manifest() */
+	phar_index               *index;
 	/* if 1, then this alias was manually specified by the user and is not a permanent alias */
 	bool             is_temporary_alias:1;
 	bool             is_modified:1;
@@ -283,6 +329,10 @@ struct _phar_archive_data {
 	bool             is_data:1;
 	/* for cached phar manifests */
 	bool             is_persistent:1;
+	/* persistent, and owned by PHAR_G(kept) */
+	bool             is_kept:1;
+	/* a kept archive that the current request uses */
+	bool             is_used:1;
 };
 
 typedef struct _phar_entry_fp_info {
@@ -321,6 +371,12 @@ static inline enum phar_fp_type phar_get_fp_type(const phar_entry_info *entry)
 	return PHAR_G(cached_fp)[entry->phar->phar_pos].manifest[entry->manifest_pos].fp_type;
 }
 
+/* The contents of the file have not been unpacked yet. */
+static inline bool phar_in_block(const phar_entry_info *entry)
+{
+	return entry->in_block && phar_get_fp_type(entry) == PHAR_FP;
+}
+
 #define PHAR_MIME_PHP '\0'
 #define PHAR_MIME_PHPS '\1'
 #define PHAR_MIME_OTHER '\2'
@@ -341,6 +397,9 @@ typedef struct _phar_entry_data {
 	/* for copies of the phar fp, defines where 0 is */
 	zend_off_t                    zero;
 	phar_entry_info          *internal_file;
+	/* the file is read from this block, which is only unpacked when something is read, and fp is NULL */
+	bool                     in_block;
+	zend_string              *block;
 } phar_entry_data;
 
 /* archive php object */
@@ -466,6 +525,30 @@ int phar_seek_efp(phar_entry_info *entry, zend_off_t offset, int whence, zend_of
 php_stream *phar_get_efp(phar_entry_info *entry, bool follow_links);
 ZEND_ATTRIBUTE_NONNULL zend_result phar_copy_entry_fp(phar_entry_info *source, phar_entry_info *dest, char **error);
 ZEND_ATTRIBUTE_NONNULL zend_result phar_open_entry_fp(phar_entry_info *entry, char **error, bool follow_links);
+
+/* phar2.c */
+#define PHAR2_HEADER_LEN 14
+zend_result phar_parse_blocks(php_stream *fp, const char *fname, size_t fname_len, const char *alias, size_t alias_len, zend_long halt_offset, const char *header, uint32_t header_len, phar_archive_data **pphar, uint32_t compression, char **error);
+zend_result phar_write_blocks(phar_archive_data *phar, php_stream *fp, char **error);
+zend_string *phar_get_block(const phar_entry_info *entry, char **error);
+void phar_blocks_free(phar_blocks *blocks, bool persistent);
+void phar_block_cache_clear(void);
+phar_archive_data *phar_get_kept(const char *path, size_t path_len);
+phar_entry_info *phar_find_entry(phar_archive_data *phar, const char *path, size_t len);
+bool phar_has_dir(const phar_archive_data *phar, const char *path, size_t len);
+void phar_index_list(const phar_index *index, const char *dir, size_t len, HashTable *names);
+void phar_load_index(phar_archive_data *phar);
+
+/* The entries of all files. To look for one file, phar_find_entry() is faster. */
+static inline HashTable *phar_manifest(phar_archive_data *phar)
+{
+	if (phar->index) {
+		phar_load_index(phar);
+	}
+	return &phar->manifest;
+}
+zend_string *phar_read_entry(phar_entry_info *entry, char **error);
+zend_string *phar_strip_comments(zend_string *source, bool keep_doc_comments);
 phar_entry_info *phar_get_link_source(phar_entry_info *entry);
 php_stream *phar_open_archive_fp(phar_archive_data *phar);
 zend_result phar_copy_on_write(phar_archive_data **pphar);

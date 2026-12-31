@@ -116,9 +116,9 @@ static zend_string* phar_get_name_for_relative_paths(zend_string *filename, bool
 		zend_string *entry = phar_fix_filepath(ZSTR_VAL(filename), ZSTR_LEN(filename), true);
 		bool is_in_phar;
 		if (ZSTR_VAL(entry)[0] == '/') {
-			is_in_phar = zend_hash_str_exists(&(phar->manifest), ZSTR_VAL(entry) + 1, ZSTR_LEN(entry) - 1);
+			is_in_phar = phar_find_entry(phar, ZSTR_VAL(entry) + 1, ZSTR_LEN(entry) - 1);
 		} else {
-			is_in_phar = zend_hash_exists(&(phar->manifest), entry);
+			is_in_phar = phar_find_entry(phar, ZSTR_VAL(entry), ZSTR_LEN(entry));
 		}
 		/* this file is not in the phar, use the original path */
 		if (!is_in_phar) {
@@ -497,19 +497,19 @@ splitted:;
 			zend_string *entry = phar_fix_filepath(filename, filename_length, true);
 			const phar_entry_info *data = NULL;
 			if (ZSTR_VAL(entry)[0] == '/') {
-				data = zend_hash_str_find_ptr(&(phar->manifest), ZSTR_VAL(entry) + 1, ZSTR_LEN(entry) - 1);
+				data = phar_find_entry(phar, ZSTR_VAL(entry) + 1, ZSTR_LEN(entry) - 1);
 				if (data) {
 					zend_string_release_ex(entry, false);
 					goto stat_entry;
 				}
 				goto notfound;
 			}
-			data = zend_hash_find_ptr(&(phar->manifest), entry);
+			data = phar_find_entry(phar, ZSTR_VAL(entry), ZSTR_LEN(entry));
 			if (data) {
 				zend_string_release_ex(entry, false);
 				goto stat_entry;
 			}
-			if (zend_hash_exists(&(phar->virtual_dirs), entry)) {
+			if (phar_has_dir(phar, ZSTR_VAL(entry), ZSTR_LEN(entry))) {
 				zend_string_release_ex(entry, false);
 				if (IS_EXISTS_CHECK(type)) {
 					RETURN_TRUE;
@@ -534,7 +534,7 @@ notfound:
 				PHAR_G(cwd_len) = 0;
 				/* clean path without cwd */
 				entry = phar_fix_filepath(filename, filename_length, true);
-				data = zend_hash_str_find_ptr(&(phar->manifest), ZSTR_VAL(entry) + 1, ZSTR_LEN(entry) - 1);
+				data = phar_find_entry(phar, ZSTR_VAL(entry) + 1, ZSTR_LEN(entry) - 1);
 				if (data) {
 					PHAR_G(cwd) = save;
 					PHAR_G(cwd_len) = save_len;
@@ -544,7 +544,7 @@ notfound:
 					}
 					goto stat_entry;
 				}
-				if (zend_hash_str_exists(&(phar->virtual_dirs), ZSTR_VAL(entry) + 1, ZSTR_LEN(entry) - 1)) {
+				if (phar_has_dir(phar, ZSTR_VAL(entry) + 1, ZSTR_LEN(entry) - 1)) {
 					PHAR_G(cwd) = save;
 					PHAR_G(cwd_len) = save_len;
 					zend_string_release_ex(entry, false);
@@ -734,9 +734,9 @@ PHP_FUNCTION(phar_is_file) /* {{{ */
 
 				zend_string *entry = phar_fix_filepath(filename, filename_len, true);
 				if (ZSTR_VAL(entry)[0] == '/') {
-					etemp = zend_hash_str_find_ptr(&(phar->manifest), ZSTR_VAL(entry) + 1, ZSTR_LEN(entry) - 1);
+					etemp = phar_find_entry(phar, ZSTR_VAL(entry) + 1, ZSTR_LEN(entry) - 1);
 				} else {
-					etemp = zend_hash_find_ptr(&(phar->manifest), entry);
+					etemp = phar_find_entry(phar, ZSTR_VAL(entry), ZSTR_LEN(entry));
 				}
 				zend_string_release_ex(entry, false);
 				if (etemp) {
@@ -789,9 +789,9 @@ PHP_FUNCTION(phar_is_link) /* {{{ */
 
 				zend_string *entry = phar_fix_filepath(filename, filename_len, true);
 				if (ZSTR_VAL(entry)[0] == '/') {
-					etemp = zend_hash_str_find_ptr(&(phar->manifest), ZSTR_VAL(entry) + 1, ZSTR_LEN(entry) - 1);
+					etemp = phar_find_entry(phar, ZSTR_VAL(entry) + 1, ZSTR_LEN(entry) - 1);
 				} else {
-					etemp = zend_hash_find_ptr(&(phar->manifest), entry);
+					etemp = phar_find_entry(phar, ZSTR_VAL(entry), ZSTR_LEN(entry));
 				}
 				zend_string_release_ex(entry, false);
 				if (etemp) {

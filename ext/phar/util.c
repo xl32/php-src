@@ -69,8 +69,8 @@ static phar_entry_info *phar_follow_one_link(phar_entry_info *entry)
 	zend_string *link;
 
 	link = phar_get_link_location(entry);
-	if (NULL != (link_entry = zend_hash_find_ptr(&(entry->phar->manifest), entry->symlink)) ||
-		NULL != (link_entry = zend_hash_find_ptr(&(entry->phar->manifest), link))) {
+	if (NULL != (link_entry = phar_find_entry(entry->phar, ZSTR_VAL(entry->symlink), ZSTR_LEN(entry->symlink))) ||
+		NULL != (link_entry = phar_find_entry(entry->phar, ZSTR_VAL(link), ZSTR_LEN(link)))) {
 		zend_string_release(link);
 		return link_entry;
 	}
@@ -281,7 +281,7 @@ zend_result phar_mount_entry(phar_archive_data *phar, const char *filename, size
 
 	entry.flags = ssb.sb.st_mode;
 
-	if (NULL != zend_hash_add_mem(&phar->manifest, entry.filename, &entry, sizeof(phar_entry_info))) {
+	if (NULL != zend_hash_add_mem(phar_manifest(phar), entry.filename, &entry, sizeof(phar_entry_info))) {
 		return SUCCESS;
 	}
 
@@ -338,7 +338,7 @@ zend_string *phar_find_in_include_path(const zend_string *filename) /* {{{ */
 splitted:;
 		zend_string *test = phar_fix_filepath(ZSTR_VAL(filename), ZSTR_LEN(filename), true);
 		if (ZSTR_VAL(test)[0] == '/') {
-			if (zend_hash_str_exists(&(phar->manifest), ZSTR_VAL(test) + 1, ZSTR_LEN(test) - 1)) {
+			if (phar_find_entry(phar, ZSTR_VAL(test) + 1, ZSTR_LEN(test) - 1)) {
 				ret = zend_string_concat3(
 					"phar://", strlen("phar://"),
 					ZSTR_VAL(arch), ZSTR_LEN(arch),
@@ -349,7 +349,7 @@ splitted:;
 				return ret;
 			}
 		} else {
-			if (zend_hash_exists(&(phar->manifest), test)) {
+			if (phar_find_entry(phar, ZSTR_VAL(test), ZSTR_LEN(test))) {
 				ret = strpprintf(0, "phar://%pS/%pS", arch, test);
 				zend_string_release_ex(test, false);
 				zend_string_release_ex(arch, false);
@@ -545,6 +545,8 @@ really_get_entry:
 		(*ret)->fp = NULL;
 		(*ret)->phar = phar;
 		(*ret)->internal_file = entry;
+		(*ret)->in_block = false;
+		(*ret)->block = NULL;
 
 		if (!phar->is_persistent) {
 			++(entry->phar->refcount);
@@ -554,7 +556,12 @@ really_get_entry:
 		return SUCCESS;
 	}
 
-	if (entry->fp_type == PHAR_MOD) {
+	/* OPcache opens files that it does not read, so wait until something is read */
+	bool in_block = !for_write && phar->is_persistent && phar_in_block(entry);
+
+	if (in_block) {
+		/* nothing to open */
+	} else if (entry->fp_type == PHAR_MOD) {
 		if (for_trunc) {
 			if (FAILURE == phar_create_writeable_entry(phar, entry, error)) {
 				return FAILURE;
@@ -590,8 +597,12 @@ really_get_entry:
 	(*ret)->position = 0;
 	(*ret)->phar = phar;
 	(*ret)->internal_file = entry;
-	(*ret)->fp = phar_get_efp(entry, true);
-	if (entry->symlink) {
+	(*ret)->fp = in_block ? NULL : phar_get_efp(entry, true);
+	(*ret)->in_block = in_block;
+	(*ret)->block = NULL;
+	if (in_block) {
+		(*ret)->zero = 0;
+	} else if (entry->symlink) {
 		phar_entry_info *link = phar_get_link_source(entry);
 		if(!link) {
 			efree(*ret);
@@ -652,7 +663,7 @@ ZEND_ATTRIBUTE_NONNULL phar_entry_data *phar_get_or_create_entry_data(zend_strin
 	}
 
 	/* create a new phar data holder */
-	ret = (phar_entry_data *) emalloc(sizeof(phar_entry_data));
+	ret = (phar_entry_data *) ecalloc(1, sizeof(phar_entry_data));
 
 	/* create an entry, this is a new file */
 	memset(&etemp, 0, sizeof(phar_entry_info));
@@ -690,7 +701,7 @@ ZEND_ATTRIBUTE_NONNULL phar_entry_data *phar_get_or_create_entry_data(zend_strin
 		etemp.tar_type = etemp.is_dir ? TAR_DIR : TAR_FILE;
 	}
 
-	phar_entry_info *entry = zend_hash_add_mem(&phar->manifest, etemp.filename, &etemp, sizeof(phar_entry_info));
+	phar_entry_info *entry = zend_hash_add_mem(phar_manifest(phar), etemp.filename, &etemp, sizeof(phar_entry_info));
 	if (!entry) {
 		php_stream_close(etemp.fp);
 		spprintf(error, 0, "phar error: unable to add new entry \"%s\" to phar \"%s\"",
@@ -822,6 +833,29 @@ ZEND_ATTRIBUTE_NONNULL zend_result phar_open_entry_fp(phar_entry_info *entry, ch
 		}
 	}
 
+#ifdef HAVE_PHAR_ZSTD
+	if (phar_in_block(entry)) {
+		zend_string *block = phar_get_block(entry, error);
+		if (!block) {
+			return FAILURE;
+		}
+		if (!phar_get_entrypufp(entry)) {
+			phar_set_entrypufp(entry, php_stream_temp_new());
+		}
+		ufp = phar_get_entrypufp(entry);
+		php_stream_seek(ufp, 0, SEEK_END);
+		loc = php_stream_tell(ufp);
+		ssize_t written = php_stream_write(ufp, ZSTR_VAL(block) + entry->offset_abs, entry->uncompressed_filesize);
+		zend_string_release(block);
+		if (written != (ssize_t) entry->uncompressed_filesize) {
+			spprintf(error, 4096, "phar error: Cannot write temporary file for decompressing phar archive \"%s\" file \"%s\"", ZSTR_VAL(phar->fname), ZSTR_VAL(entry->filename));
+			return FAILURE;
+		}
+		phar_set_fp_type(entry, PHAR_UFP, loc);
+		return SUCCESS;
+	}
+#endif
+
 	if (entry->is_modified) {
 		return SUCCESS;
 	}
@@ -833,7 +867,7 @@ ZEND_ATTRIBUTE_NONNULL zend_result phar_open_entry_fp(phar_entry_info *entry, ch
 		return SUCCESS;
 	}
 
-	if (entry->fp_type != PHAR_FP) {
+	if (phar_get_fp_type(entry) != PHAR_FP) {
 		/* either newly created or already modified */
 		return SUCCESS;
 	}
@@ -944,7 +978,7 @@ ZEND_ATTRIBUTE_NONNULL phar_entry_info * phar_open_jit(const phar_archive_data *
 
 zend_result phar_free_alias(const phar_archive_data *phar) /* {{{ */
 {
-	if (phar->refcount || phar->is_persistent) {
+	if (phar->refcount || (phar->is_persistent && !phar->is_kept)) {
 		return FAILURE;
 	}
 
@@ -1115,6 +1149,12 @@ phar_archive_data* phar_get_archive(const char *fname, size_t fname_len, const c
 		if (!archive && PHAR_G(manifest_cached)) {
 			archive = zend_hash_str_find_ptr(&cached_phars, my_realpath, my_realpath_len);
 		}
+#ifdef HAVE_PHAR_ZSTD
+		if (!archive && (archive = phar_get_kept(my_realpath, my_realpath_len))) {
+			efree(my_realpath);
+			return phar_get_archive(ZSTR_VAL(archive->fname), ZSTR_LEN(archive->fname), alias, alias_len, error);
+		}
+#endif
 		efree(my_realpath);
 
 		if (archive) {
@@ -1234,7 +1274,7 @@ phar_entry_info *phar_get_entry_info_dir(phar_archive_data *phar, char *path, si
 		path_len--;
 	}
 
-	phar_entry_info *entry = zend_hash_str_find_ptr(&phar->manifest, path, path_len);
+	phar_entry_info *entry = phar_find_entry(phar, path, path_len);
 	if (entry) {
 		if (entry->is_deleted) {
 			/* entry is deleted, but has not been flushed to disk yet */
@@ -1257,7 +1297,7 @@ phar_entry_info *phar_get_entry_info_dir(phar_archive_data *phar, char *path, si
 	}
 
 	if (dir) {
-		if (zend_hash_str_exists(&phar->virtual_dirs, path, path_len)) {
+		if (phar_has_dir(phar, path, path_len)) {
 			/* a file or directory exists in a sub-directory of this path */
 			entry = (phar_entry_info *) ecalloc(1, sizeof(phar_entry_info));
 			/* this next line tells PharFileInfo->__destruct() to efree the filename */
@@ -1279,7 +1319,7 @@ phar_entry_info *phar_get_entry_info_dir(phar_archive_data *phar, char *path, si
 				size_t test_len;
 				php_stream_statbuf ssb;
 
-				entry = zend_hash_find_ptr(&phar->manifest, str_key);
+				entry = phar_find_entry(phar, ZSTR_VAL(str_key), ZSTR_LEN(str_key));
 				if (!entry) {
 					if (error) {
 						spprintf(error, 4096, "phar internal error: mounted path \"%s\" could not be retrieved from manifest", ZSTR_VAL(str_key));
@@ -1330,7 +1370,7 @@ phar_entry_info *phar_get_entry_info_dir(phar_archive_data *phar, char *path, si
 				}
 				efree(mount_path);
 
-				entry = zend_hash_str_find_ptr(&phar->manifest, path, path_len);
+				entry = phar_find_entry(phar, path, path_len);
 				if (!entry) {
 					if (error) {
 						spprintf(error, 4096, "phar error: path \"%s\" exists as file \"%s\" and could not be retrieved after being mounted", path, test);
@@ -2057,7 +2097,11 @@ void phar_add_virtual_dirs(phar_archive_data *phar, const char *filename, size_t
 		if (!filename_len) {
 			break;
 		}
-		if (GC_FLAGS(&phar->virtual_dirs) & GC_PERSISTENT) {
+		if (phar->is_kept) {
+			/* an interned string would be freed at the end of the request */
+			str = zend_string_init(filename, filename_len, true);
+			GC_MAKE_PERSISTENT_LOCAL(str);
+		} else if (GC_FLAGS(&phar->virtual_dirs) & GC_PERSISTENT) {
 			str = zend_string_init_interned(filename, filename_len, 1);
 		} else {
 			str = zend_string_init(filename, filename_len, 0);
@@ -2102,14 +2146,22 @@ static void phar_manifest_copy_ctor(zval *zv) /* {{{ */
 }
 /* }}} */
 
-static phar_archive_data* phar_copy_cached_phar(const phar_archive_data *persistent_phar) /* {{{ */
+static phar_archive_data* phar_copy_cached_phar(phar_archive_data *persistent_phar) /* {{{ */
 {
 	HashTable newmanifest;
 	phar_archive_object *objphar;
 
+	phar_load_index(persistent_phar);
 	phar_archive_data *phar = emalloc(sizeof(phar_archive_data));
 	*phar = *persistent_phar;
 	phar->is_persistent = 0;
+	phar->is_kept = 0;
+	if (phar->blocks) {
+		size_t size = sizeof(phar_blocks) + phar->blocks->count * sizeof(phar_block);
+		phar->blocks = emalloc(size);
+		memcpy(phar->blocks, persistent_phar->blocks, size);
+		phar->blocks->fd = -1;
+	}
 	zend_string_addref(phar->fname);
 
 	if (phar->alias) {
@@ -2123,7 +2175,7 @@ static phar_archive_data* phar_copy_cached_phar(const phar_archive_data *persist
 	phar_metadata_tracker_clone(&phar->metadata_tracker);
 
 	zend_hash_init(&newmanifest, sizeof(phar_entry_info), NULL, destroy_phar_manifest_entry, 0);
-	zend_hash_copy(&newmanifest, &persistent_phar->manifest, phar_manifest_copy_ctor);
+	zend_hash_copy(&newmanifest, phar_manifest(persistent_phar), phar_manifest_copy_ctor);
 	zend_hash_apply_with_argument(&newmanifest, phar_update_cached_entry, (void *)phar);
 	phar->manifest = newmanifest;
 	zend_hash_init(&phar->mounted_dirs, sizeof(char *), NULL, NULL, 0);
@@ -2134,6 +2186,7 @@ static phar_archive_data* phar_copy_cached_phar(const phar_archive_data *persist
 	ZEND_HASH_MAP_FOREACH_PTR(&PHAR_G(phar_persist_map), objphar) {
 		if (zend_string_equals(objphar->archive->fname, phar->fname)) {
 			objphar->archive = phar;
+			++phar->refcount;
 		}
 	} ZEND_HASH_FOREACH_END();
 	return phar;
@@ -2143,6 +2196,12 @@ static phar_archive_data* phar_copy_cached_phar(const phar_archive_data *persist
 zend_result phar_copy_on_write(phar_archive_data **pphar) /* {{{ */
 {
 	phar_archive_data *newpphar = phar_copy_cached_phar(*pphar);
+
+	if ((*pphar)->is_kept) {
+		/* other than the archives of phar.cache_list, it is in both maps */
+		zend_hash_str_del(&PHAR_G(phar_alias_map), newpphar->alias, newpphar->alias_len);
+		zend_hash_del(&PHAR_G(phar_fname_map), newpphar->fname);
+	}
 
 	zval *pzv = zend_hash_add_ptr(&(PHAR_G(phar_fname_map)), newpphar->fname, newpphar);
 	if (!pzv) {
